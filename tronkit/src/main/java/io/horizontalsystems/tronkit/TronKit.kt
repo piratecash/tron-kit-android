@@ -173,8 +173,20 @@ class TronKit(
         return transactionManager.getFullTransactionsFlow(tags)
     }
 
-    suspend fun getFullTransactionsBefore(tags: List<List<String>>, fromHash: ByteArray? = null, limit: Int? = null): List<FullTransaction> {
-        return transactionManager.getFullTransactionsBefore(tags, fromHash, limit)
+    /** [sinceTimestampMs] is inclusive and [untilTimestampMs] exclusive, both in milliseconds. */
+    suspend fun getFullTransactionsBefore(
+        tags: List<List<String>>,
+        fromHash: ByteArray? = null,
+        limit: Int? = null,
+        sinceTimestampMs: Long? = null,
+        untilTimestampMs: Long? = null
+    ): List<FullTransaction> {
+        return transactionManager.getFullTransactionsBefore(tags, fromHash, limit, sinceTimestampMs, untilTimestampMs)
+    }
+
+    /** Oldest stored transaction timestamp in milliseconds matching [tags], or null when none. */
+    suspend fun getOldestTransactionTimestamp(tags: List<List<String>>): Long? {
+        return transactionManager.getOldestTransactionTimestamp(tags)
     }
 
     suspend fun getFullTransactions(hashes: List<ByteArray>): List<FullTransaction> {

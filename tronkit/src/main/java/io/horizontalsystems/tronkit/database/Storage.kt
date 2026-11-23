@@ -115,31 +115,47 @@ class Storage(
         database.transactionDao().insertTransactionsIfNotExists(transactions)
     }
 
-    suspend fun getTransactionsBefore(tags: List<List<String>>, hash: ByteArray?, limit: Int?): List<Transaction> {
-        return getTransactionsFrom(tags, hash, true, limit)
+    suspend fun getTransactionsBefore(
+        tags: List<List<String>>,
+        hash: ByteArray?,
+        limit: Int?,
+        sinceTimestamp: Long? = null,
+        untilTimestamp: Long? = null
+    ): List<Transaction> {
+        return getTransactionsFrom(tags, hash, true, limit, sinceTimestamp, untilTimestamp)
     }
 
     suspend fun getTransactionsAfter(tags: List<List<String>>, hash: ByteArray?, limit: Int?): List<Transaction> {
         return getTransactionsFrom(tags, hash, false, limit)
     }
 
-   private suspend fun getTransactionsFrom(tags: List<List<String>>, hash: ByteArray?, descending: Boolean, limit: Int?): List<Transaction> {
-        val whereConditions = mutableListOf<String>()
+    /** Oldest timestamp (milliseconds) among stored transactions matching [tags], or null when none. */
+    suspend fun getOldestTransactionTimestamp(tags: List<List<String>>): Long? {
+        val filter = TransactionFilter(tags)
+        val sqlQuery = """
+                      SELECT MIN(tx.timestamp)
+                      FROM `Transaction` as tx
+                      ${filter.joins}
+                      ${filter.whereClause}
+                      """
 
-        if (tags.isNotEmpty()) {
-            val tagConditions = tags
-                .mapIndexed { index, andTags ->
-                    val tagsString = andTags.joinToString(", ") { "'$it'" }
-                    "transaction_tags_$index.name IN ($tagsString)"
-                }
-                .joinToString(" AND ")
+        return database.transactionDao().getTimestampByRawQuery(RoomRawQuery(sqlQuery))
+    }
 
-            whereConditions.add(tagConditions)
-        }
+    private suspend fun getTransactionsFrom(
+        tags: List<List<String>>,
+        hash: ByteArray?,
+        descending: Boolean,
+        limit: Int?,
+        sinceTimestamp: Long? = null,
+        untilTimestamp: Long? = null
+    ): List<Transaction> {
+        val filter = TransactionFilter(tags, sinceTimestamp, untilTimestamp)
 
         hash?.let { database.transactionDao().getTransaction(hash) }?.let { fromTransaction ->
             val comparisonOperator = if (descending) "<" else ">"
-            val fromCondition = """
+            filter.conditions.add(
+                """
                            (
                                 tx.timestamp $comparisonOperator ${fromTransaction.timestamp} OR 
                                 (
@@ -148,17 +164,9 @@ class Storage(
                                 )
                            )
                            """
-
-            whereConditions.add(fromCondition)
+            )
         }
 
-        val transactionTagJoinStatements = tags
-            .mapIndexed { index, _ ->
-                "INNER JOIN TransactionTag AS transaction_tags_$index ON tx.hash = transaction_tags_$index.hash"
-            }
-            .joinToString("\n")
-
-        val whereClause = if (whereConditions.isNotEmpty()) "WHERE ${whereConditions.joinToString(" AND ")}" else ""
         val orderByType = if (descending) "DESC" else "ASC"
         val orderClause = "ORDER BY tx.timestamp $orderByType, HEX(tx.hash) $orderByType"
         val limitClause = limit?.let { "LIMIT $limit" } ?: ""
@@ -166,13 +174,41 @@ class Storage(
         val sqlQuery = """
                       SELECT tx.*
                       FROM `Transaction` as tx
-                      $transactionTagJoinStatements
-                      $whereClause
+                      ${filter.joins}
+                      ${filter.whereClause}
                       $orderClause
                       $limitClause
                       """
 
         return database.transactionDao().getTransactionsByRawQuery(RoomRawQuery(sqlQuery))
+    }
+
+    private class TransactionFilter(tags: List<List<String>>, sinceTimestamp: Long? = null, untilTimestamp: Long? = null) {
+        val conditions = mutableListOf<String>()
+
+        val joins = tags
+            .mapIndexed { index, _ ->
+                "INNER JOIN TransactionTag AS transaction_tags_$index ON tx.hash = transaction_tags_$index.hash"
+            }
+            .joinToString("\n")
+
+        val whereClause: String
+            get() = if (conditions.isNotEmpty()) "WHERE ${conditions.joinToString(" AND ")}" else ""
+
+        init {
+            if (tags.isNotEmpty()) {
+                conditions.add(
+                    tags
+                        .mapIndexed { index, andTags ->
+                            val tagsString = andTags.joinToString(", ") { "'$it'" }
+                            "transaction_tags_$index.name IN ($tagsString)"
+                        }
+                        .joinToString(" AND ")
+                )
+            }
+            sinceTimestamp?.let { conditions.add("tx.timestamp >= $it") }
+            untilTimestamp?.let { conditions.add("tx.timestamp < $it") }
+        }
     }
 
     fun getInternalTransactions(): List<InternalTransaction> {

@@ -51,10 +51,19 @@ class TransactionManager(
         }.filter { it.isNotEmpty() }
     }
 
-    suspend fun getFullTransactionsBefore(tags: List<List<String>>, fromHash: ByteArray? = null, limit: Int? = null): List<FullTransaction> {
-        val transactions = storage.getTransactionsBefore(tags, fromHash, limit)
+    suspend fun getFullTransactionsBefore(
+        tags: List<List<String>>,
+        fromHash: ByteArray? = null,
+        limit: Int? = null,
+        sinceTimestampMs: Long? = null,
+        untilTimestampMs: Long? = null
+    ): List<FullTransaction> {
+        val transactions = storage.getTransactionsBefore(tags, fromHash, limit, sinceTimestampMs, untilTimestampMs)
         return decorationManager.decorateTransactions(transactions)
     }
+
+    suspend fun getOldestTransactionTimestamp(tags: List<List<String>>): Long? =
+        storage.getOldestTransactionTimestamp(tags)
 
     suspend fun getFullTransactionsAfter(tags: List<List<String>>, fromHash: ByteArray? = null, limit: Int? = null): List<FullTransaction> =
         storage.getTransactionsAfter(tags, fromHash, limit)
