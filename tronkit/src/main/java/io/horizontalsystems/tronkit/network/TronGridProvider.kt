@@ -46,7 +46,9 @@ class TronGridProvider(
     baseUrl: URL,
     apiKeys: List<String>,
     private val auth: String? = null,
-    eventListenerFactory: EventListener.Factory? = null
+    eventListenerFactory: EventListener.Factory? = null,
+    readTimeoutMs: Long = DEFAULT_READ_TIMEOUT_MS,
+    waitForRateLimit: Boolean = true,
 ) : IRpcApiProvider, INodeApiProvider, IHistoryProvider {
 
     private var currentRpcId = AtomicInteger(0)
@@ -63,7 +65,7 @@ class TronGridProvider(
         val apiKeyInterceptor: Interceptor = if (apiKeys.isEmpty()) {
             Interceptor { chain -> chain.proceed(chain.request()) }
         } else {
-            RateLimitInterceptor(ApiKeyProvider(apiKeys))
+            RateLimitInterceptor(ApiKeyProvider(apiKeys), waitForHealthyKey = waitForRateLimit)
         }
 
         val httpClient = OkHttpClient.Builder()
@@ -81,7 +83,7 @@ class TronGridProvider(
                 }
             }
             .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
+            .readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
             .apply { eventListenerFactory?.let { eventListenerFactory(it) } }
 
         val url = baseUrl.toString()
@@ -163,8 +165,8 @@ class TronGridProvider(
             )
         ).await()
 
-        check(response.Error == null) {
-            "createTransaction error: ${response.Error?.let { hexStringToUtf8String(it) }}"
+        response.Error?.let {
+            throw NodeResponseError("createTransaction error: ${hexStringToUtf8String(it)}")
         }
 
         return response
@@ -189,8 +191,11 @@ class TronGridProvider(
             )
         ).await()
 
-        check(response.result.result) {
-            "triggerSmartContract error: ${response.result.code} - ${hexStringToUtf8String(response.result.message)}"
+        if (!response.result.result) {
+            throw NodeResponseError(
+                "triggerSmartContract error: ${response.result.code} - ${hexStringToUtf8String(response.result.message)}",
+                response.result.code
+            )
         }
 
         return response.transaction
@@ -241,8 +246,11 @@ class TronGridProvider(
             )
         ).await()
 
-        check(response.result.result) {
-            "estimateEnergy error: ${response.result.code} - ${hexStringToUtf8String(response.result.message)}"
+        if (!response.result.result) {
+            throw NodeResponseError(
+                "estimateEnergy error: ${response.result.code} - ${hexStringToUtf8String(response.result.message)}",
+                response.result.code
+            )
         }
 
         return response.energy_required
@@ -263,12 +271,11 @@ class TronGridProvider(
             )
         ).await()
 
-        check(response.result.result) {
-            "triggerConstantContract error: ${response.result.code} - ${
-                hexStringToUtf8String(
-                    response.result.message
-                )
-            }"
+        if (!response.result.result) {
+            throw NodeResponseError(
+                "triggerConstantContract error: ${response.result.code} - ${hexStringToUtf8String(response.result.message)}",
+                response.result.code
+            )
         }
 
         return response.energy_used
@@ -485,6 +492,9 @@ class TronGridProvider(
         private const val PAGE_LIMIT = 200
         private const val ORDER_BY = "block_timestamp,asc"
         private const val CREATOR_DEFAULT_ENERGY_LIMIT = 10_000_000L
+
+        // Long enough for a page of history
+        private const val DEFAULT_READ_TIMEOUT_MS = 60_000L
     }
 }
 

@@ -3,11 +3,14 @@ package io.horizontalsystems.tronkit.network
 import okhttp3.Interceptor
 import okhttp3.Request
 import okhttp3.Response
+import java.io.IOException
 import java.util.logging.Logger
 
 class RateLimitInterceptor(
     private val apiKeyProvider: ApiKeyProvider,
-    private val sleeper: Sleeper = Sleeper { Thread.sleep(it) }
+    private val sleeper: Sleeper = Sleeper { Thread.sleep(it) },
+    // false: fail fast instead of sleeping, so a failover caller can move on to another node
+    private val waitForHealthyKey: Boolean = true,
 ) : Interceptor {
 
     private val logger = Logger.getLogger("RateLimitInterceptor")
@@ -15,24 +18,27 @@ class RateLimitInterceptor(
     override fun intercept(chain: Interceptor.Chain): Response {
         val originalRequest = chain.request()
 
-        var apiKey = waitForHealthyKey()
+        var apiKey = firstHealthyKey()
         var response = chain.proceed(originalRequest.withApiKey(apiKey))
 
         var attempt = 0
         while (response.code == HTTP_TOO_MANY_REQUESTS && attempt < MAX_RETRIES) {
             attempt++
-            val retryAfterSec = parseRetryAfter(response)
-            response.close()
-
-            apiKeyProvider.banKey(apiKey, retryAfterSec * 1000)
+            apiKeyProvider.banKey(apiKey, parseRetryAfter(response) * 1000)
 
             val nextKey = apiKeyProvider.nextHealthyKey()
+            if (nextKey == null && !waitForHealthyKey) {
+                logger.info("All keys banned, not waiting (attempt $attempt/$MAX_RETRIES)")
+                return response
+            }
+            response.close()
+
             if (nextKey != null) {
                 logger.info("Rate limited, rotating to healthy key (attempt $attempt/$MAX_RETRIES)")
                 apiKey = nextKey
             } else {
                 logger.info("All keys banned (attempt $attempt/$MAX_RETRIES)")
-                apiKey = waitForHealthyKey()
+                apiKey = sleepUntilHealthyKey()
             }
 
             response = chain.proceed(originalRequest.withApiKey(apiKey))
@@ -41,7 +47,14 @@ class RateLimitInterceptor(
         return response
     }
 
-    private fun waitForHealthyKey(): String {
+    private fun firstHealthyKey(): String =
+        if (waitForHealthyKey) {
+            sleepUntilHealthyKey()
+        } else {
+            apiKeyProvider.nextHealthyKey() ?: throw IOException("All API keys are rate limited")
+        }
+
+    private fun sleepUntilHealthyKey(): String {
         while (true) {
             apiKeyProvider.nextHealthyKey()?.let { return it }
 

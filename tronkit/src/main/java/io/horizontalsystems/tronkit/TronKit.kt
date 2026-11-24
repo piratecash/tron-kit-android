@@ -29,6 +29,7 @@ import io.horizontalsystems.tronkit.models.TransferContract
 import io.horizontalsystems.tronkit.models.TriggerSmartContract
 import io.horizontalsystems.tronkit.network.ConnectionManager
 import io.horizontalsystems.tronkit.network.CreatedTransaction
+import io.horizontalsystems.tronkit.network.FailoverNodeProvider
 import io.horizontalsystems.tronkit.network.NowBlock
 import io.horizontalsystems.tronkit.network.IHistoryProvider
 import io.horizontalsystems.tronkit.network.Network
@@ -460,7 +461,7 @@ class TronKit(
             eventListenerFactory: EventListener.Factory? = null,
             nameResolver: DatabaseNameResolver = DatabaseNameResolver.Identity,
         ): TronKit {
-            val tronGridProvider = TronGridProvider(rpcSource.urls.first(), rpcSource.apiKeys, rpcSource.auth, eventListenerFactory)
+            val nodeProvider = FailoverNodeProvider.forSource(rpcSource, eventListenerFactory)
 
             val historyProvider: IHistoryProvider? = transactionSource?.let { source ->
                 when (source.type) {
@@ -479,8 +480,8 @@ class TronKit(
             val decorationManager = DecorationManager(storage).apply {
                 addTransactionDecorator(Trc20TransactionDecorator(address))
             }
-            val transactionManager = TransactionManager(address, storage, decorationManager, Gson(), tronGridProvider)
-            val chainParameterManager = ChainParameterManager(tronGridProvider, storage)
+            val transactionManager = TransactionManager(address, storage, decorationManager, Gson(), nodeProvider)
+            val chainParameterManager = ChainParameterManager(nodeProvider, storage)
 
             val transactionSyncer = historyProvider?.let {
                 TransactionSyncer(it, transactionManager, storage, address)
@@ -489,8 +490,8 @@ class TronKit(
             val syncer = Syncer(
                 address = address,
                 syncTimer = syncTimer,
-                rpcApiProvider = tronGridProvider,
-                nodeApiProvider = tronGridProvider,
+                rpcApiProvider = nodeProvider,
+                nodeApiProvider = nodeProvider,
                 historyProvider = historyProvider,
                 accountInfoManager = accountInfoManager,
                 chainParameterManager = chainParameterManager,
@@ -498,10 +499,10 @@ class TronKit(
                 storage = storage
             )
 
-            val transactionSender = TransactionSender(tronGridProvider)
-            val rawTransactionBroadcaster = RawTransactionBroadcaster(tronGridProvider, storage)
-            val feeProvider = FeeProvider(tronGridProvider, chainParameterManager)
-            val allowanceManager = AllowanceManager(address, tronGridProvider)
+            val transactionSender = TransactionSender(nodeProvider)
+            val rawTransactionBroadcaster = RawTransactionBroadcaster(nodeProvider, storage)
+            val feeProvider = FeeProvider(nodeProvider, chainParameterManager)
+            val allowanceManager = AllowanceManager(address, nodeProvider)
 
             return TronKit(
                 address,

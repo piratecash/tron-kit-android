@@ -10,6 +10,8 @@ import io.horizontalsystems.tronkit.decoration.DecorationManager
 import io.horizontalsystems.tronkit.hexStringToByteArray
 import io.horizontalsystems.tronkit.models.Address
 import io.horizontalsystems.tronkit.models.Transaction
+import io.horizontalsystems.tronkit.network.CreatedTransaction
+import io.horizontalsystems.tronkit.network.RawData
 import io.horizontalsystems.tronkit.network.TronGridProvider
 import io.horizontalsystems.tronkit.network.TronScanProvider
 import kotlinx.coroutines.runBlocking
@@ -112,6 +114,25 @@ class TransactionManagerReceiptTest {
         assertEquals(0L, row.energyFee)
         assertEquals(2_000L, row.originEnergyUsage)
         assertEquals(3_000L, row.energyUsageTotal)
+    }
+
+    @Test
+    fun handle_alreadySyncedAsConfirmed_keepsConfirmedRow() = runBlocking {
+        syncFromTronScan()
+
+        transactionManager.handle(
+            CreatedTransaction(
+                visible = false,
+                txID = HASH,
+                raw_data = RawData(emptyList(), "0000", "00000000", 1_700_000_300_000, 1_700_000_000_000, null),
+                raw_data_hex = "0a020001",
+                Error = null
+            )
+        )
+
+        val row = storedRow()
+        assertTrue(row.confirmed)
+        assertEquals(100_000L, row.fee)
     }
 
     private suspend fun syncFromTronScan() {

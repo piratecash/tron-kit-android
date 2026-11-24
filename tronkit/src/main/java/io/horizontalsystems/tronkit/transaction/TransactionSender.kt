@@ -9,11 +9,14 @@ import io.horizontalsystems.tronkit.network.CreatedTransaction
 import io.horizontalsystems.tronkit.network.INodeApiProvider
 import io.horizontalsystems.tronkit.network.SignedTransaction
 import io.horizontalsystems.tronkit.network.signedTransaction
+import kotlinx.coroutines.CancellationException
 import org.tron.protos.Protocol.Transaction
 
 class TransactionSender(
     private val nodeApiProvider: INodeApiProvider
 ) {
+    private val deliveryCheck = DeliveryCheck(nodeApiProvider)
+
     private fun isValidCreatedTransaction(createdTransaction: CreatedTransaction, contract: Contract): Boolean {
         val rawData = Transaction.raw.parseFrom(ByteString.fromHex(createdTransaction.raw_data_hex))
         val createdContractProto = if (rawData.contractCount == 1) rawData.getContract(0) else null
@@ -62,7 +65,13 @@ class TransactionSender(
 
     suspend fun broadcastTransaction(createdTransaction: CreatedTransaction, signer: Signer): String {
         val signedTransaction = signTransaction(createdTransaction, signer)
-        nodeApiProvider.broadcastTransaction(signedTransaction)
+        try {
+            nodeApiProvider.broadcastTransaction(signedTransaction)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            if (!deliveryCheck.isDelivered(error, createdTransaction.txID)) throw error
+        }
         return createdTransaction.txID.lowercase()
     }
 

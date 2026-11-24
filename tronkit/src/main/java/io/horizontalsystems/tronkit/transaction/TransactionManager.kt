@@ -90,7 +90,8 @@ class TransactionManager(
             contractsRaw = gson.toJson(createdTransaction.raw_data.contract),
             confirmed = false
         )
-        storage.saveTransactions(listOf(transaction))
+        // History sync may have stored it as confirmed while the broadcast was being recovered.
+        storage.saveTransactionsIfNotExists(listOf(transaction))
 
         process(false)
     }

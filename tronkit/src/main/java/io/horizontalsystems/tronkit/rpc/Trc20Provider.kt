@@ -6,9 +6,10 @@ import io.horizontalsystems.tronkit.contracts.trc20.NameMethod
 import io.horizontalsystems.tronkit.contracts.trc20.SymbolMethod
 import io.horizontalsystems.tronkit.decoration.TokenInfo
 import io.horizontalsystems.tronkit.models.Address
+import io.horizontalsystems.tronkit.models.RpcSource
+import io.horizontalsystems.tronkit.network.FailoverNodeProvider
 import io.horizontalsystems.tronkit.network.IRpcApiProvider
 import io.horizontalsystems.tronkit.network.Network
-import io.horizontalsystems.tronkit.network.TronGridProvider
 import io.horizontalsystems.tronkit.toBigInteger
 import io.horizontalsystems.tronkit.toHexString
 
@@ -69,10 +70,11 @@ class Trc20Provider(
     }
 
     companion object {
-        fun getInstance(network: Network, tronGridApiKeys: List<String>): Trc20Provider {
-            val tronGridProvider = TronGridProvider(network.tronGridUrl, tronGridApiKeys)
-            return Trc20Provider(tronGridProvider)
-        }
+        fun getInstance(rpcSource: RpcSource): Trc20Provider =
+            Trc20Provider(FailoverNodeProvider.forSource(rpcSource))
+
+        fun getInstance(network: Network, tronGridApiKeys: List<String>): Trc20Provider =
+            getInstance(RpcSource.tronGrid(network, tronGridApiKeys))
     }
 
 }

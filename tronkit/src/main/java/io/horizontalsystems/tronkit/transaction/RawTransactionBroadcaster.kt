@@ -22,6 +22,7 @@ class RawTransactionBroadcaster(
 ) {
     private val inFlightTxIds = ConcurrentHashMap.newKeySet<String>()
     private val retryRunning = AtomicBoolean(false)
+    private val deliveryCheck = DeliveryCheck(nodeApiProvider)
 
     suspend fun broadcast(
         rawTransaction: ByteArray,
@@ -125,7 +126,7 @@ class RawTransactionBroadcaster(
         retryMetadata: RawTransactionRetryMetadata?,
         now: Long
     ): RawTransactionBroadcastResult {
-        if (error.isKnownSubmitted(decoded.txId)) {
+        if (error.isKnownSubmitted(decoded.txId) || deliveryCheck.isDelivered(error, decoded.txId)) {
             return RawTransactionBroadcastResult(decoded.txId, RawTransactionBroadcastStatus.AlreadyKnown)
         }
 
@@ -170,7 +171,7 @@ class RawTransactionBroadcaster(
 
     private fun Throwable.isKnownSubmitted(txId: String): Boolean {
         return this is TransactionError.BroadcastFailed &&
-                (code == CODE_DUP_TRANSACTION || this.txId?.equals(txId, ignoreCase = true) == true)
+                (code == DeliveryCheck.CODE_DUP_TRANSACTION || this.txId?.equals(txId, ignoreCase = true) == true)
     }
 
     private fun Throwable.isPermanent(): Boolean {
@@ -182,8 +183,6 @@ class RawTransactionBroadcaster(
     companion object {
         private const val DEFAULT_RETRY_INTERVAL_MS = 60_000L
         private const val DEFAULT_NETWORK_TIMEOUT_MS = 30_000L
-
-        private const val CODE_DUP_TRANSACTION = "DUP_TRANSACTION_ERROR"
 
         private val PERMANENT_CODES = setOf(
             "TRANSACTION_EXPIRATION_ERROR",

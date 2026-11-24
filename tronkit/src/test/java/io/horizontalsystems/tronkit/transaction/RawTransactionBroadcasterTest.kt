@@ -44,6 +44,10 @@ class RawTransactionBroadcasterTest {
         networkTimeoutMs = 1_000
     )
 
+    init {
+        coEvery { nodeApiProvider.transactionExists(any()) } returns false
+    }
+
     @Test
     fun broadcast_success_returnsSubmittedWithoutQueue() = runTest {
         coEvery { nodeApiProvider.broadcastTransaction(any()) } returns TX_ID
@@ -110,6 +114,18 @@ class RawTransactionBroadcasterTest {
         }
 
         assertTrue(error is IOException)
+        coVerify(exactly = 1) { nodeApiProvider.transactionExists(TX_ID) }
+        verify(exactly = 0) { storage.insertRawTransactionBroadcastRecord(any()) }
+    }
+
+    @Test
+    fun broadcast_networkErrorButOnChain_returnsAlreadyKnown() = runTest {
+        coEvery { nodeApiProvider.broadcastTransaction(any()) } throws IOException("network")
+        coEvery { nodeApiProvider.transactionExists(TX_ID) } returns true
+
+        val result = broadcaster.broadcast(RAW_TRANSACTION, null)
+
+        assertEquals(RawTransactionBroadcastStatus.AlreadyKnown, result.status)
         verify(exactly = 0) { storage.insertRawTransactionBroadcastRecord(any()) }
     }
 

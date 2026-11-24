@@ -1,6 +1,7 @@
 package io.horizontalsystems.tronkit.transaction
 
 import io.horizontalsystems.hdwalletkit.Utils
+import io.horizontalsystems.tronkit.TronKit.TransactionError
 import io.horizontalsystems.tronkit.hexStringToByteArray
 import io.horizontalsystems.tronkit.network.CreatedTransaction
 import io.horizontalsystems.tronkit.network.INodeApiProvider
@@ -13,9 +14,12 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Test
+import java.io.IOException
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class TransactionSenderTest {
@@ -59,6 +63,52 @@ class TransactionSenderTest {
         assertEquals(TX_ID, txId)
         assertEquals(listOf(SIGNATURE.toRawHexString()), signedTransactionSlot.captured.signature)
         assertEquals(CREATED_TRANSACTION.raw_data_hex, signedTransactionSlot.captured.raw_data_hex)
+    }
+
+    @Test
+    fun broadcastTransaction_duplicateError_returnsTxId() = runTest {
+        every { signer.sign(CREATED_TRANSACTION) } returns SIGNATURE
+        coEvery { nodeApiProvider.broadcastTransaction(any<SignedTransaction>()) } throws
+            TransactionError.BroadcastFailed("DUP_TRANSACTION_ERROR", "duplicate", null)
+
+        assertEquals(TX_ID, transactionSender.broadcastTransaction(CREATED_TRANSACTION, signer))
+        coVerify(exactly = 0) { nodeApiProvider.transactionExists(any()) }
+    }
+
+    @Test
+    fun broadcastTransaction_failedButOnChain_returnsTxId() = runTest {
+        every { signer.sign(CREATED_TRANSACTION) } returns SIGNATURE
+        coEvery { nodeApiProvider.broadcastTransaction(any<SignedTransaction>()) } throws IOException("network")
+        coEvery { nodeApiProvider.transactionExists(TX_ID) } returns true
+
+        assertEquals(TX_ID, transactionSender.broadcastTransaction(CREATED_TRANSACTION, signer))
+    }
+
+    @Test
+    fun broadcastTransaction_failedNotOnChain_throwsOriginalError() = runTest {
+        val originalError = IOException("network")
+        every { signer.sign(CREATED_TRANSACTION) } returns SIGNATURE
+        coEvery { nodeApiProvider.broadcastTransaction(any<SignedTransaction>()) } throws originalError
+        coEvery { nodeApiProvider.transactionExists(TX_ID) } returns false
+
+        assertSame(originalError, broadcastError())
+    }
+
+    @Test
+    fun broadcastTransaction_onChainCheckHangs_throwsOriginalError() = runTest {
+        val originalError = IOException("network")
+        every { signer.sign(CREATED_TRANSACTION) } returns SIGNATURE
+        coEvery { nodeApiProvider.broadcastTransaction(any<SignedTransaction>()) } throws originalError
+        coEvery { nodeApiProvider.transactionExists(TX_ID) } coAnswers { awaitCancellation() }
+
+        assertSame(originalError, broadcastError())
+    }
+
+    private suspend fun broadcastError(): Throwable? = try {
+        transactionSender.broadcastTransaction(CREATED_TRANSACTION, signer)
+        null
+    } catch (error: Throwable) {
+        error
     }
 
     companion object {

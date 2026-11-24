@@ -8,8 +8,10 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
+import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicLong
 
@@ -44,10 +46,11 @@ class RateLimitInterceptorTest {
 
     private fun createClient(
         provider: ApiKeyProvider,
-        sleeper: RateLimitInterceptor.Sleeper = fakeSleeper
+        sleeper: RateLimitInterceptor.Sleeper = fakeSleeper,
+        waitForHealthyKey: Boolean = true
     ): OkHttpClient =
         OkHttpClient.Builder()
-            .addInterceptor(RateLimitInterceptor(provider, sleeper))
+            .addInterceptor(RateLimitInterceptor(provider, sleeper, waitForHealthyKey))
             .build()
 
     private fun createClient(keyCount: Int): OkHttpClient =
@@ -435,6 +438,49 @@ class RateLimitInterceptorTest {
 
         assertEquals(200, response.code)
         assertEquals(1, server.requestCount)
+    }
+
+    // --- No-wait mode ---
+
+    private val failingSleeper = RateLimitInterceptor.Sleeper { fail("must not sleep, slept $it ms") }
+
+    @Test
+    fun intercept_noWait_allKeysBanned_throwsWithoutSleeping() {
+        val provider = createProvider(listOf("k1", "k2"))
+        provider.banKey("k1", 30_000)
+        provider.banKey("k2", 30_000)
+        val client = createClient(provider, failingSleeper, waitForHealthyKey = false)
+
+        try {
+            client.newCall(request()).execute()
+            fail("expected IOException")
+        } catch (_: IOException) {
+        }
+
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun intercept_noWait_429NoHealthyKey_returns429WithoutSleeping() {
+        val client = createClient(createProvider(1), failingSleeper, waitForHealthyKey = false)
+        server.enqueue(enqueue429("10"))
+
+        val response = client.newCall(request()).execute()
+
+        assertEquals(429, response.code)
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun intercept_noWait_429HealthyKeyLeft_rotatesWithoutSleeping() {
+        val client = createClient(createProvider(2), failingSleeper, waitForHealthyKey = false)
+        server.enqueue(enqueue429("10"))
+        server.enqueue(MockResponse().setResponseCode(200))
+
+        val response = client.newCall(request()).execute()
+
+        assertEquals(200, response.code)
+        assertEquals(2, server.requestCount)
     }
 
     // --- Normal traffic round-robins ---
