@@ -6,6 +6,7 @@ import io.horizontalsystems.tronkit.account.AccountInfoManager
 import io.horizontalsystems.tronkit.database.Storage
 import io.horizontalsystems.tronkit.models.AccountInfo
 import io.horizontalsystems.tronkit.models.Address
+import io.horizontalsystems.tronkit.network.FailoverNodeProvider
 import io.horizontalsystems.tronkit.network.IHistoryProvider
 import io.horizontalsystems.tronkit.network.INodeApiProvider
 import io.horizontalsystems.tronkit.network.IRpcApiProvider
@@ -30,7 +31,11 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.IOException
 import java.math.BigInteger
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TestTimeSource
+import kotlin.time.TimeSource
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SyncerTest {
@@ -64,6 +69,7 @@ class SyncerTest {
         historyProvider: IHistoryProvider?,
         syncAddress: Address = address,
         nodeApi: INodeApiProvider = nodeApiProvider,
+        timeSource: TimeSource = TimeSource.Monotonic,
     ): Syncer {
         val s = Syncer(
             address = syncAddress,
@@ -75,6 +81,7 @@ class SyncerTest {
             chainParameterManager = chainParameterManager,
             transactionSyncer = transactionSyncer,
             storage = storage,
+            timeSource = timeSource,
         )
         s.start(testScope)
         return s
@@ -191,6 +198,32 @@ class SyncerTest {
         val balanceSlot = slot<BigInteger>()
         coVerify { accountInfoManager.handle(capture(balanceSlot)) }
         assertEquals(BigInteger.valueOf(3000), balanceSlot.captured)
+    }
+
+    @Test
+    fun sync_historyProviderFailed_usesRpcUntilCooldownEnds() = testScope.runTest {
+        val historyProvider = mockk<IHistoryProvider>()
+        coEvery { historyProvider.fetchAccountInfo(any()) } throws IOException("timeout")
+        coEvery { rpcApiProvider.fetch(any<BlockNumberJsonRpc>()) } returnsMany listOf(200L, 201L, 202L)
+        coEvery { nodeApiProvider.fetchAccount(any()) } returns NodeAccountResponse(BigInteger.valueOf(3000))
+        val timeSource = TestTimeSource()
+        val syncerWithHistory = createSyncer(historyProvider, timeSource = timeSource)
+        simulateTimerReady(syncerWithHistory)
+
+        syncerWithHistory.sync()
+        advanceUntilIdle()
+        timeSource += FailoverNodeProvider.PREFERRED_TTL - 1.seconds
+        syncerWithHistory.sync()
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { historyProvider.fetchAccountInfo(any()) }
+        coVerify(exactly = 2) { nodeApiProvider.fetchAccount(any()) }
+
+        timeSource += 1.seconds
+        syncerWithHistory.sync()
+        advanceUntilIdle()
+
+        coVerify(exactly = 2) { historyProvider.fetchAccountInfo(any()) }
     }
 
     // --- Test 6: no history provider, uses RPC path ---

@@ -6,6 +6,7 @@ import io.horizontalsystems.tronkit.account.AccountInfoManager
 import io.horizontalsystems.tronkit.contracts.trc20.BalanceOfMethod
 import io.horizontalsystems.tronkit.database.Storage
 import io.horizontalsystems.tronkit.models.Address
+import io.horizontalsystems.tronkit.network.FailoverNodeProvider
 import io.horizontalsystems.tronkit.network.IHistoryProvider
 import io.horizontalsystems.tronkit.network.INodeApiProvider
 import io.horizontalsystems.tronkit.network.IRpcApiProvider
@@ -20,6 +21,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.math.BigInteger
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.Volatile
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 
 class Syncer(
     private val address: Address,
@@ -31,9 +35,14 @@ class Syncer(
     private val chainParameterManager: ChainParameterManager,
     private val transactionSyncer: TransactionSyncer?,
     private val storage: Storage,
+    private val timeSource: TimeSource = TimeSource.Monotonic,
 ) : SyncTimer.Listener {
 
     private val syncing = AtomicBoolean(false)
+
+    // A hanging history host would otherwise delay every balance sync by its connect timeout.
+    @Volatile
+    private var historyFailedAt: TimeMark? = null
     private var scope: CoroutineScope? = null
 
     var syncState: SyncState = SyncState.NotSynced(SyncError.NotStarted())
@@ -123,10 +132,12 @@ class Syncer(
     }
 
     private suspend fun onNewBlockHeight() {
-        if (historyProvider != null) {
+        val history = historyProvider?.takeUnless { isHistoryCoolingDown() }
+        if (history != null) {
             try {
-                syncAccountViaHistory(historyProvider)
+                syncAccountViaHistory(history)
             } catch (_: Throwable) {
+                historyFailedAt = timeSource.markNow()
                 syncAccountViaRpc()
             }
         } else {
@@ -137,6 +148,9 @@ class Syncer(
 
         syncState = SyncState.Synced()
     }
+
+    private fun isHistoryCoolingDown(): Boolean =
+        historyFailedAt?.let { it.elapsedNow() < FailoverNodeProvider.PREFERRED_TTL } == true
 
     private suspend fun syncAccountViaHistory(provider: IHistoryProvider) {
         try {
