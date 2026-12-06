@@ -3,6 +3,7 @@ package io.horizontalsystems.tronkit.transaction
 import io.horizontalsystems.tronkit.TronKit.TransactionError
 import io.horizontalsystems.tronkit.network.INodeApiProvider
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -18,6 +19,13 @@ internal class DeliveryCheck(
     suspend fun isDelivered(error: Throwable, txId: String): Boolean =
         error.isDuplicateTransaction() || existsOnChain(txId)
 
+    /** `gettransactionbyid` sees a transaction only once it is in a block, so one look right after a failure misses it. */
+    suspend fun awaitOnChain(txId: String): Boolean =
+        withTimeoutOrNull(15.seconds) {
+            while (!existsOnChain(txId)) delay(1.seconds)
+            true
+        } == true
+
     private suspend fun existsOnChain(txId: String): Boolean =
         try {
             withTimeoutOrNull(timeout) { nodeApiProvider.transactionExists(txId) } == true
@@ -30,7 +38,7 @@ internal class DeliveryCheck(
     companion object {
         const val CODE_DUP_TRANSACTION = "DUP_TRANSACTION_ERROR"
 
-        private fun Throwable.isDuplicateTransaction() =
+        fun Throwable.isDuplicateTransaction() =
             this is TransactionError.BroadcastFailed && code == CODE_DUP_TRANSACTION
     }
 }

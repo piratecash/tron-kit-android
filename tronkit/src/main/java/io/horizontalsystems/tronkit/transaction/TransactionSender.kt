@@ -9,6 +9,7 @@ import io.horizontalsystems.tronkit.network.CreatedTransaction
 import io.horizontalsystems.tronkit.network.INodeApiProvider
 import io.horizontalsystems.tronkit.network.SignedTransaction
 import io.horizontalsystems.tronkit.network.signedTransaction
+import io.horizontalsystems.tronkit.transaction.DeliveryCheck.Companion.isDuplicateTransaction
 import kotlinx.coroutines.CancellationException
 import org.tron.protos.Protocol.Transaction
 
@@ -70,7 +71,11 @@ class TransactionSender(
         } catch (error: CancellationException) {
             throw error
         } catch (error: Throwable) {
-            if (!deliveryCheck.isDelivered(error, createdTransaction.txID)) throw error
+            // Any failure may hide a POST that reached a node (transport retries, key rotation, failover),
+            // so only finding the transaction proves the outcome either way.
+            if (!error.isDuplicateTransaction() && !deliveryCheck.awaitOnChain(createdTransaction.txID)) {
+                throw TransactionError.BroadcastUnconfirmed(createdTransaction.txID.lowercase(), error)
+            }
         }
         return createdTransaction.txID.lowercase()
     }

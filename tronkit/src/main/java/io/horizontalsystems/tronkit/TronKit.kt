@@ -380,6 +380,14 @@ class TronKit(
             override val message: String?,
             val txId: String?
         ) : TransactionError()
+
+        /** The broadcast failed and the transaction was not found on chain afterwards: it may still land. */
+        class BroadcastUnconfirmed(
+            val txId: String,
+            override val cause: Throwable?
+        ) : TransactionError() {
+            override val message: String get() = "Broadcast of $txId unconfirmed"
+        }
     }
 
     companion object {
