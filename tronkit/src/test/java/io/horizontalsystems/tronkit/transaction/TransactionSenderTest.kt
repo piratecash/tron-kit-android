@@ -123,6 +123,35 @@ class TransactionSenderTest {
     }
 
     @Test
+    fun broadcastTransaction_rejectedNotOnChain_throwsRefusalAfterLookupWindow() = runTest {
+        every { signer.sign(CREATED_TRANSACTION) } returns SIGNATURE
+        coEvery { nodeApiProvider.broadcastTransaction(any<SignedTransaction>()) } throws REJECTION
+        coEvery { nodeApiProvider.transactionExists(TX_ID) } returns false
+
+        assertSame(REJECTION, broadcastError())
+        assertEquals(15_000L, testScheduler.currentTime)
+    }
+
+    @Test
+    fun broadcastTransaction_rejectedButOnChain_returnsTxId() = runTest {
+        every { signer.sign(CREATED_TRANSACTION) } returns SIGNATURE
+        coEvery { nodeApiProvider.broadcastTransaction(any<SignedTransaction>()) } throws REJECTION
+        coEvery { nodeApiProvider.transactionExists(TX_ID) } returns true
+
+        assertEquals(TX_ID, transactionSender.broadcastTransaction(CREATED_TRANSACTION, signer))
+    }
+
+    @Test
+    fun broadcastTransaction_busyNodesNotOnChain_throwsUnconfirmed() = runTest {
+        every { signer.sign(CREATED_TRANSACTION) } returns SIGNATURE
+        coEvery { nodeApiProvider.broadcastTransaction(any<SignedTransaction>()) } throws
+            TransactionError.BroadcastFailed("SERVER_BUSY", "busy", TX_ID, certainlyNotTaken = true)
+        coEvery { nodeApiProvider.transactionExists(TX_ID) } returns false
+
+        assertTrue(broadcastError() is TransactionError.BroadcastUnconfirmed)
+    }
+
+    @Test
     fun broadcastTransaction_lookupAlwaysFails_throwsUnconfirmed() = runTest {
         every { signer.sign(CREATED_TRANSACTION) } returns SIGNATURE
         coEvery { nodeApiProvider.broadcastTransaction(any<SignedTransaction>()) } throws IOException("network")
@@ -164,6 +193,9 @@ class TransactionSenderTest {
         private const val FEE_LIMIT = 10_000_000L
         private val SIGNATURE = ByteArray(65) { 1 }
         private val CREATED_TRANSACTION = createdTransaction(feeLimit = null)
+        private val REJECTION = TransactionError.BroadcastFailed(
+            "CONTRACT_VALIDATE_ERROR", "balance is not sufficient", TX_ID, certainlyNotTaken = true,
+        )
 
         private fun createdTransaction(feeLimit: Long?) = CreatedTransaction(
             visible = false,

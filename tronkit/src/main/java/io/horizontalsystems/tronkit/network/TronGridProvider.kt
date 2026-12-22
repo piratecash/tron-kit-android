@@ -35,6 +35,7 @@ import retrofit2.http.Headers
 import retrofit2.http.POST
 import retrofit2.http.Path
 import retrofit2.http.Query
+import retrofit2.http.Tag
 import java.math.BigInteger
 import java.net.URL
 import java.util.Base64
@@ -71,6 +72,7 @@ class TronGridProvider(
         val httpClient = OkHttpClient.Builder()
             .addInterceptor(apiKeyInterceptor)
             .addInterceptor(loggingInterceptor)
+            .addNetworkInterceptor(BroadcastAttempts.Counter)
             .apply {
                 auth?.let { credentials ->
                     val encoded = Base64.getEncoder().encodeToString(credentials.toByteArray())
@@ -98,14 +100,14 @@ class TronGridProvider(
 
     override suspend fun <T> fetch(rpc: JsonRpc<T>): T {
         rpc.id = currentRpcId.incrementAndGet()
-        val response = rpcApi.rpc(gsonRpc.toJson(rpc)).await()
-        return rpc.parseResponse(response, gsonRpc)
+        val response = rpcApi.rpc(gsonRpc.toJson(rpc)).awaitAnswer("jsonrpc")
+        return rpc.parseResponse(gsonRpc.fromJson(response, RpcResponse::class.java), gsonRpc)
     }
 
     // INodeApiProvider
 
     override suspend fun fetchAccount(address: String): NodeAccountResponse? {
-        val response = extensionApi.getAccount(GetAccountRequest(address)).await()
+        val response = extensionApi.getAccount(GetAccountRequest(address)).awaitAnswer("getAccount")
         val balance = response["balance"]?.takeIf { !it.isJsonNull }?.asBigInteger
         val hasAddress = response["address"]?.isJsonNull == false
         if (balance == null && !hasAddress) return null
@@ -139,12 +141,13 @@ class TronGridProvider(
     )
 
     override suspend fun fetchChainParameters(): List<ChainParameterResponse> {
-        val response = extensionApi.getChainParameters().await()
+        val response = extensionApi.getChainParameters().awaitAnswer("getChainParameters")
+            .parse<ChainParametersResponse>()
         return response.chainParameter.map { ChainParameterResponse(it.key, it.value) }
     }
 
     override suspend fun getNowBlock(): NowBlock {
-        val response = extensionApi.getNowBlock().await()
+        val response = extensionApi.getNowBlock().awaitAnswer("getNowBlock").parse<GetNowBlockResponse>()
         return NowBlock(
             number = response.block_header.raw_data.number,
             blockId = response.blockID,
@@ -165,11 +168,15 @@ class TronGridProvider(
             )
         ).await()
 
-        response.Error?.let {
-            throw NodeResponseError("createTransaction error: ${hexStringToUtf8String(it)}")
+        // Here `Error` is also how the node refuses the transfer itself, which no other node would accept.
+        hexStringToUtf8String(response.errorText())?.let { text ->
+            throw NodeResponseError(
+                "createTransaction error: $text",
+                NodeResponseError.NODE_ERROR.takeIf { NodeResponseError.isNodeFailure(text) },
+            )
         }
 
-        return response
+        return response.parse()
     }
 
     override suspend fun triggerSmartContract(
@@ -189,7 +196,7 @@ class TronGridProvider(
                 fee_limit = feeLimit,
                 call_value = callValue
             )
-        ).await()
+        ).awaitAnswer("triggerSmartContract").parse<TriggerSmartContractResponse>()
 
         if (!response.result.result) {
             throw NodeResponseError(
@@ -208,10 +215,17 @@ class TronGridProvider(
         broadcastTransaction(createdTransaction.signedTransaction(signature))
     }
 
-    override suspend fun broadcastTransaction(signedTransaction: SignedTransaction): String {
-        val response = extensionApi.broadcastTransaction(signedTransaction).await()
+    override suspend fun broadcastTransaction(signedTransaction: SignedTransaction): String =
+        BroadcastAttempts.track { broadcastTransaction(signedTransaction, it) }
+
+    internal suspend fun broadcastTransaction(signedTransaction: SignedTransaction, attempts: BroadcastAttempts): String {
+        val answer = extensionApi.broadcastTransaction(signedTransaction, attempts).await()
+        if (answer.errorText()?.let(NodeResponseError::isRateLimited) == true) attempts.onNotTaken()
+
+        val response = answer.throwOnError("broadcastTransaction").parse<BroadcastTransactionResponse>()
 
         if (!response.result) {
+            if (response.code in BroadcastAttempts.NOT_TAKEN_CODES) attempts.onNotTaken()
             throw TransactionError.BroadcastFailed(
                 code = response.code.orEmpty(),
                 message = hexStringToUtf8String(response.message),
@@ -224,7 +238,7 @@ class TronGridProvider(
 
     override suspend fun transactionExists(txId: String): Boolean {
         return try {
-            val response = extensionApi.getTransactionById(GetTransactionByIdRequest(txId)).await()
+            val response = extensionApi.getTransactionById(GetTransactionByIdRequest(txId)).awaitAnswer("getTransactionById")
             response.get("txID")?.asString?.equals(txId, ignoreCase = true) == true
         } catch (error: HttpException) {
             if (error.code() == 404) false else throw error
@@ -244,7 +258,7 @@ class TronGridProvider(
                 function_selector = functionSelector,
                 parameter = parameter
             )
-        ).await()
+        ).awaitAnswer("estimateEnergy").parse<EstimateEnergyResponse>()
 
         if (!response.result.result) {
             throw NodeResponseError(
@@ -262,14 +276,15 @@ class TronGridProvider(
         functionSelector: String,
         parameter: String
     ): Long {
-        val response = extensionApi.triggerConstantContract(
+        val answer = extensionApi.triggerConstantContract(
             TriggerConstantContractRequest(
                 owner_address = ownerAddress,
                 contract_address = contractAddress,
                 function_selector = functionSelector,
                 parameter = parameter
             )
-        ).await()
+        ).awaitAnswer("triggerConstantContract")
+        val response = answer.parse<TriggerConstantContractResponse>()
 
         if (!response.result.result) {
             throw NodeResponseError(
@@ -278,11 +293,24 @@ class TronGridProvider(
             )
         }
 
+        // `result` only says that the call was run; whether it reverted is in the transaction.
+        if (answer.hasFailedExecution()) {
+            val message = hexStringToUtf8String(response.result.message) ?: "REVERT"
+            throw NodeResponseError("triggerConstantContract error: $CONTRACT_EXE_ERROR - $message", CONTRACT_EXE_ERROR)
+        }
+
         return response.energy_used
     }
 
+    // java-tron 4.8.2 sends only `ret`, 4.8.3 adds `contractRet`; a successful call has an empty object here.
+    private fun JsonObject.hasFailedExecution(): Boolean =
+        getAsJsonObject("transaction")?.getAsJsonArray("ret")?.any {
+            val ret = it.asJsonObject
+            ret.get("ret")?.asString == "FAILED" || ret.get("contractRet")?.asString == "REVERT"
+        } == true
+
     override suspend fun getAccountResource(address: String): AccountResources {
-        val response = extensionApi.getAccountResource(GetAccountRequest(address)).await()
+        val response = extensionApi.getAccountResource(GetAccountRequest(address)).awaitAnswer("getAccountResource")
         return AccountResources(
             freeBandwidth = AccountResources.Resource(response.longOrZero("freeNetLimit"), response.longOrZero("freeNetUsed")),
             stakedBandwidth = AccountResources.Resource(response.longOrZero("NetLimit"), response.longOrZero("NetUsed")),
@@ -291,7 +319,7 @@ class TronGridProvider(
     }
 
     override suspend fun getContract(contractAddress: String): ContractInfo {
-        val response = extensionApi.getContract(GetTransactionByIdRequest(contractAddress)).await()
+        val response = extensionApi.getContract(GetTransactionByIdRequest(contractAddress)).awaitAnswer("getContract")
         return ContractInfo(
             consumeUserResourcePercent = response.longOrZero("consume_user_resource_percent"),
             // java-tron ContractCapsule.getOriginEnergyLimit: an unset (0) limit means the creator default.
@@ -301,7 +329,7 @@ class TronGridProvider(
     }
 
     override suspend fun getTransactionInfoById(txId: String): TransactionInfo? {
-        val response = extensionApi.getTransactionInfoById(GetTransactionByIdRequest(txId)).await()
+        val response = extensionApi.getTransactionInfoById(GetTransactionByIdRequest(txId)).awaitAnswer("getTransactionInfoById")
         if (!response.has("blockNumber")) return null
         val receipt = response.getAsJsonObject("receipt") ?: JsonObject()
         return TransactionInfo(
@@ -380,6 +408,19 @@ class TronGridProvider(
 
     // Helpers
 
+    // java-tron reports its own failures as HTTP 200 with an `Error` member; read as data it looks like an empty answer.
+    private suspend fun Single<JsonObject>.awaitAnswer(call: String): JsonObject = await().throwOnError(call)
+
+    private fun JsonObject.throwOnError(call: String): JsonObject {
+        val text = errorText() ?: return this
+        throw NodeResponseError("$call error: $text", NodeResponseError.NODE_ERROR)
+    }
+
+    private fun JsonObject.errorText(): String? =
+        get("Error")?.takeIf { it.isJsonPrimitive }?.asString
+
+    private inline fun <reified T> JsonObject.parse(): T = gson.fromJson(this, T::class.java)
+
     // Protobuf omits zero values from the response.
     private fun JsonObject.longOrZero(key: String): Long =
         get(key)?.takeIf { !it.isJsonNull }?.asLong ?: 0
@@ -413,7 +454,7 @@ class TronGridProvider(
     private interface TronGridRpcAPI {
         @POST("jsonrpc")
         @Headers("Content-Type: application/json", "Accept: application/json")
-        fun rpc(@Body jsonRpc: String): Single<RpcResponse>
+        fun rpc(@Body jsonRpc: String): Single<JsonObject>
     }
 
     private interface TronGridExtensionAPI {
@@ -447,23 +488,26 @@ class TronGridProvider(
 
         @POST("wallet/createtransaction")
         @Headers("Content-Type: application/json", "Accept: application/json")
-        fun createTransaction(@Body request: CreateTransactionRequest): Single<CreatedTransaction>
+        fun createTransaction(@Body request: CreateTransactionRequest): Single<JsonObject>
 
         @POST("wallet/triggersmartcontract")
         @Headers("Content-Type: application/json", "Accept: application/json")
-        fun triggerSmartContract(@Body request: TriggerSmartContractRequest): Single<TriggerSmartContractResponse>
+        fun triggerSmartContract(@Body request: TriggerSmartContractRequest): Single<JsonObject>
 
         @POST("wallet/estimateenergy")
         @Headers("Content-Type: application/json", "Accept: application/json")
-        fun estimateEnergy(@Body request: EstimateEnergyRequest): Single<EstimateEnergyResponse>
+        fun estimateEnergy(@Body request: EstimateEnergyRequest): Single<JsonObject>
 
         @POST("wallet/triggerconstantcontract")
         @Headers("Content-Type: application/json", "Accept: application/json")
-        fun triggerConstantContract(@Body request: TriggerConstantContractRequest): Single<TriggerConstantContractResponse>
+        fun triggerConstantContract(@Body request: TriggerConstantContractRequest): Single<JsonObject>
 
         @POST("wallet/broadcasttransaction")
         @Headers("Content-Type: application/json", "Accept: application/json")
-        fun broadcastTransaction(@Body signedTransaction: SignedTransaction): Single<BroadcastTransactionResponse>
+        fun broadcastTransaction(
+            @Body signedTransaction: SignedTransaction,
+            @Tag attempts: BroadcastAttempts,
+        ): Single<JsonObject>
 
         @POST("wallet/gettransactionbyid")
         @Headers("Content-Type: application/json", "Accept: application/json")
@@ -482,15 +526,16 @@ class TronGridProvider(
         fun getContract(@Body request: GetTransactionByIdRequest): Single<JsonObject>
 
         @GET("wallet/getchainparameters")
-        fun getChainParameters(): Single<ChainParametersResponse>
+        fun getChainParameters(): Single<JsonObject>
 
         @GET("wallet/getnowblock")
-        fun getNowBlock(): Single<GetNowBlockResponse>
+        fun getNowBlock(): Single<JsonObject>
     }
 
     companion object {
         private const val PAGE_LIMIT = 200
         private const val ORDER_BY = "block_timestamp,asc"
+        private const val CONTRACT_EXE_ERROR = "CONTRACT_EXE_ERROR"
         private const val CREATOR_DEFAULT_ENERGY_LIMIT = 10_000_000L
 
         // Long enough for a page of history

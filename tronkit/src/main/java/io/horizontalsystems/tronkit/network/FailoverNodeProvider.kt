@@ -61,11 +61,14 @@ internal class FailoverNodeProvider(
     ): CreatedTransaction =
         execute { it.triggerSmartContract(ownerAddress, contractAddress, functionSelector, parameter, callValue, feeLimit) }
 
-    override suspend fun broadcastTransaction(createdTransaction: CreatedTransaction, signature: ByteArray) =
-        execute { it.broadcastTransaction(createdTransaction, signature) }
+    override suspend fun broadcastTransaction(createdTransaction: CreatedTransaction, signature: ByteArray) {
+        broadcastTransaction(createdTransaction.signedTransaction(signature))
+    }
 
     override suspend fun broadcastTransaction(signedTransaction: SignedTransaction): String =
-        execute { it.broadcastTransaction(signedTransaction) }
+        BroadcastAttempts.track { attempts ->
+            execute { it.broadcastTransaction(signedTransaction, attempts) }
+        }
 
     // Any node may be the one that took the transaction, so all are asked and one that has it is enough.
     override suspend fun transactionExists(txId: String): Boolean =

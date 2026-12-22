@@ -11,6 +11,7 @@ import io.horizontalsystems.tronkit.network.IHistoryProvider
 import io.horizontalsystems.tronkit.network.INodeApiProvider
 import io.horizontalsystems.tronkit.network.IRpcApiProvider
 import io.horizontalsystems.tronkit.network.NodeAccountResponse
+import io.horizontalsystems.tronkit.network.NodeResponseError
 import io.horizontalsystems.tronkit.network.TronGridProvider
 import io.horizontalsystems.tronkit.rpc.BlockNumberJsonRpc
 import io.horizontalsystems.tronkit.rpc.CallJsonRpc
@@ -261,6 +262,20 @@ class SyncerTest {
 
         coVerify { accountInfoManager.handleInactiveAccount() }
         assertTrue(syncer.syncState is SyncState.Synced)
+    }
+
+    @Test
+    fun sync_rpcPathNodeError_keepsBalanceAndReportsNotSynced() = testScope.runTest {
+        coEvery { rpcApiProvider.fetch(any<BlockNumberJsonRpc>()) } returns 200L
+        coEvery { nodeApiProvider.fetchAccount(any()) } throws NodeResponseError("getAccount error: internal server error")
+        simulateTimerReady(syncer)
+
+        syncer.sync()
+        advanceUntilIdle()
+
+        assertTrue(syncer.syncState is SyncState.NotSynced)
+        verify(exactly = 0) { accountInfoManager.handleInactiveAccount() }
+        verify(exactly = 0) { accountInfoManager.handle(any<BigInteger>()) }
     }
 
     // --- RPC path, existing account with 0 TRX: real provider, it decides what "no balance" means ---

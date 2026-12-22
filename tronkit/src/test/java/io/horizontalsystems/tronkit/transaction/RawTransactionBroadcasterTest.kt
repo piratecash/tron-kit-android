@@ -8,6 +8,7 @@ import io.horizontalsystems.tronkit.models.RawTransactionBroadcastRecord
 import io.horizontalsystems.tronkit.models.RawTransactionBroadcastStatus
 import io.horizontalsystems.tronkit.models.RawTransactionRetryMetadata
 import io.horizontalsystems.tronkit.network.INodeApiProvider
+import io.horizontalsystems.tronkit.network.NodeResponseError
 import io.horizontalsystems.tronkit.network.RawData
 import io.horizontalsystems.tronkit.network.SignedTransaction
 import io.horizontalsystems.tronkit.toRawHexString
@@ -25,6 +26,7 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
@@ -86,6 +88,111 @@ class RawTransactionBroadcasterTest {
 
         assertEquals(RawTransactionBroadcastStatus.AlreadyKnown, result.status)
         verify(exactly = 0) { storage.insertRawTransactionBroadcastRecord(any()) }
+    }
+
+    @Test
+    fun broadcast_rejectedWithEchoedTxId_throwsInsteadOfAlreadyKnown() = runTest {
+        val refusal = notTaken("CONTRACT_VALIDATE_ERROR")
+        coEvery { nodeApiProvider.broadcastTransaction(any()) } throws refusal
+
+        assertSame(refusal, broadcastError(RawTransactionRetryMetadata(EXPIRATION)))
+        verify(exactly = 0) { storage.insertRawTransactionBroadcastRecord(any()) }
+    }
+
+    @Test
+    fun broadcast_busyWithEchoedTxId_queues() = runTest {
+        coEvery { nodeApiProvider.broadcastTransaction(any()) } throws notTaken("SERVER_BUSY")
+
+        val result = broadcaster.broadcast(RAW_TRANSACTION, RawTransactionRetryMetadata(EXPIRATION))
+
+        assertEquals(RawTransactionBroadcastStatus.Queued, result.status)
+        verify { storage.insertRawTransactionBroadcastRecord(match { it.txId == TX_ID }) }
+    }
+
+    @Test
+    fun broadcast_busyWithEchoedTxIdWithoutMetadata_throwsWithoutQueue() = runTest {
+        val refusal = notTaken("SERVER_BUSY")
+        coEvery { nodeApiProvider.broadcastTransaction(any()) } throws refusal
+
+        assertSame(refusal, broadcastError(retryMetadata = null))
+        verify(exactly = 0) { storage.insertRawTransactionBroadcastRecord(any()) }
+    }
+
+    @Test
+    fun broadcast_refusedAfterLostAnswerWithoutMetadata_returnsAlreadyKnown() = runTest {
+        coEvery { nodeApiProvider.broadcastTransaction(any()) } throws
+            unclear("CONTRACT_VALIDATE_ERROR")
+
+        val result = broadcaster.broadcast(RAW_TRANSACTION, retryMetadata = null)
+
+        assertEquals(RawTransactionBroadcastStatus.AlreadyKnown, result.status)
+    }
+
+    @Test
+    fun broadcast_nodeError_queues() = runTest {
+        coEvery { nodeApiProvider.broadcastTransaction(any()) } throws
+            NodeResponseError("broadcastTransaction error: internal server error", NodeResponseError.NODE_ERROR)
+
+        val result = broadcaster.broadcast(RAW_TRANSACTION, RawTransactionRetryMetadata(EXPIRATION))
+
+        assertEquals(RawTransactionBroadcastStatus.Queued, result.status)
+    }
+
+    @Test
+    fun retry_busyWithEchoedTxId_keepsRecord() = runTest {
+        every { storage.rawTransactionBroadcastRecordsDue(any(), any()) } returns listOf(RECORD)
+        coEvery { nodeApiProvider.broadcastTransaction(any()) } throws notTaken("SERVER_BUSY")
+
+        broadcaster.retryQueued()
+
+        verify { storage.updateRawTransactionBroadcastRecord(match { it.txId == TX_ID && it.retriesCount == 1 }) }
+        verify(exactly = 0) { storage.deleteRawTransactionBroadcastRecord(TX_ID) }
+    }
+
+    @Test
+    fun broadcast_busyAfterLostAnswer_queuesOrReportsKnownWithoutMetadata() = runTest {
+        coEvery { nodeApiProvider.broadcastTransaction(any()) } throws unclear("SERVER_BUSY")
+
+        val queued = broadcaster.broadcast(RAW_TRANSACTION, RawTransactionRetryMetadata(EXPIRATION))
+        val known = broadcaster.broadcast(RAW_TRANSACTION, retryMetadata = null)
+
+        assertEquals(RawTransactionBroadcastStatus.Queued, queued.status)
+        assertEquals(RawTransactionBroadcastStatus.AlreadyKnown, known.status)
+    }
+
+    @Test
+    fun retry_busyAfterLostAnswer_keepsRecord() = runTest {
+        every { storage.rawTransactionBroadcastRecordsDue(any(), any()) } returns listOf(RECORD)
+        listOf("SERVER_BUSY", "BANDWITH_ERROR").forEach { code ->
+            coEvery { nodeApiProvider.broadcastTransaction(any()) } throws unclear(code)
+            broadcaster.retryQueued()
+        }
+
+        verify(exactly = 0) { storage.deleteRawTransactionBroadcastRecord(TX_ID) }
+    }
+
+    @Test
+    fun broadcast_refusedWhileQueued_staysQueued() = runTest {
+        every { storage.rawTransactionBroadcastRecordsDue(any(), any()) } returns listOf(RECORD)
+        coEvery { nodeApiProvider.broadcastTransaction(any()) } throws notTaken("CONTRACT_VALIDATE_ERROR")
+
+        val result = broadcaster.broadcast(RAW_TRANSACTION, retryMetadata = null)
+
+        assertEquals(RawTransactionBroadcastStatus.Queued, result.status)
+        verify(exactly = 0) { storage.deleteRawTransactionBroadcastRecord(any()) }
+    }
+
+    private fun unclear(code: String) =
+        TransactionError.BroadcastFailed(code, "refused", TX_ID, certainlyNotTaken = false)
+
+    private fun notTaken(code: String) =
+        TransactionError.BroadcastFailed(code, "refused", TX_ID, certainlyNotTaken = true)
+
+    private suspend fun broadcastError(retryMetadata: RawTransactionRetryMetadata?): Throwable? = try {
+        broadcaster.broadcast(RAW_TRANSACTION, retryMetadata)
+        null
+    } catch (error: Throwable) {
+        error
     }
 
     @Test

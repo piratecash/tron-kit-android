@@ -6,8 +6,10 @@ import io.horizontalsystems.tronkit.rpc.BlockNumberJsonRpc
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -100,10 +102,110 @@ class TronGridProviderTest {
     }
 
     @Test
-    fun fetchAccount_errorResponse_returnsNull() = runBlocking {
+    fun fetchAccount_errorResponse_throwsInsteadOfNotActivated() = runBlocking {
         enqueueJson("""{"Error": "class java.lang.NullPointerException : null"}""")
 
-        assertNull(createProvider().fetchAccount("someAddress"))
+        val error = nodeError { createProvider().fetchAccount("someAddress") }
+
+        assertEquals("getAccount error: class java.lang.NullPointerException : null", error.message)
+        assertTrue(error.isNodeState)
+    }
+
+    // --- triggerConstantContract ---
+
+    @Test
+    fun triggerConstantContract_ret482Failed_throwsExecutionError() = assertConstantCallFails("""{"ret":"FAILED"}""")
+
+    @Test
+    fun triggerConstantContract_ret483FailedAndRevert_throwsExecutionError() =
+        assertConstantCallFails("""{"ret":"FAILED","contractRet":"REVERT"}""")
+
+    @Test
+    fun triggerConstantContract_onlyContractRetRevert_throwsExecutionError() =
+        assertConstantCallFails("""{"contractRet":"REVERT"}""")
+
+    @Test
+    fun triggerConstantContract_emptyRet_returnsEnergy() = runBlocking {
+        enqueueJson(constantCall("{}"))
+
+        assertEquals(541L, createProvider().triggerConstantContract("41aa", "41bb", "transfer(address,uint256)", "00"))
+    }
+
+    private fun assertConstantCallFails(ret: String) = runBlocking {
+        enqueueJson(constantCall(ret))
+
+        val error = nodeError {
+            createProvider().triggerConstantContract("41aa", "41bb", "transfer(address,uint256)", "00")
+        }
+
+        assertEquals("CONTRACT_EXE_ERROR", error.code)
+        assertTrue(error.message.orEmpty().endsWith("REVERT opcode executed"))
+    }
+
+    private fun constantCall(ret: String): String {
+        val message = "REVERT opcode executed".toByteArray().joinToString("") { "%02x".format(it) }
+        return """{"result":{"result":true,"message":"$message"},"energy_used":541,"transaction":{"ret":[$ret]}}"""
+    }
+
+    // --- broadcast outcome ---
+
+    @Test
+    fun broadcastTransaction_onlyPostRefusedForTheTransaction_isRejected() = runBlocking {
+        listOf(
+            "SIGERROR", "CONTRACT_VALIDATE_ERROR", "CONTRACT_EXE_ERROR",
+            "BANDWITH_ERROR", "TOO_BIG_TRANSACTION_ERROR", "TRANSACTION_EXPIRATION_ERROR",
+        ).forEach { code ->
+            enqueueJson(refusal(code))
+            assertTrue(code, broadcastError(createProvider()).isRejected)
+        }
+    }
+
+    @Test
+    fun broadcastTransaction_nodeMayHoldTransaction_isNotCertainlyNotTaken() = runBlocking {
+        listOf("NOT_ENOUGH_EFFECTIVE_CONNECTION", "OTHER_ERROR", "SOMETHING_NEW").forEach { code ->
+            enqueueJson(refusal(code))
+            assertFalse(code, broadcastError(createProvider()).certainlyNotTaken)
+        }
+    }
+
+    @Test
+    fun broadcastTransaction_rateLimitedThenRefusedWithAnotherKey_isRejected() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(429).addHeader("Retry-After", "60"))
+        enqueueJson(refusal("CONTRACT_VALIDATE_ERROR"))
+
+        assertTrue(broadcastError(createProvider(apiKeys = listOf("first", "second"))).isRejected)
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test
+    fun broadcastTransaction_okHttpResendsAfterLostAnswer_isNotRejected() = runBlocking {
+        val provider = createProvider()
+        enqueueJson("""{"balance": 1}""")
+        provider.fetchAccount("someAddress")
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+        enqueueJson(refusal("CONTRACT_VALIDATE_ERROR"))
+
+        val error = broadcastError(provider)
+
+        assertEquals(3, server.requestCount)
+        assertEquals("CONTRACT_VALIDATE_ERROR", error.code)
+        assertFalse(error.certainlyNotTaken)
+    }
+
+    private fun refusal(code: String) = """{"result":false,"code":"$code","message":"","txid":"abc"}"""
+
+    private suspend fun broadcastError(provider: TronGridProvider): TransactionError.BroadcastFailed = try {
+        provider.broadcastTransaction(SIGNED_TRANSACTION)
+        throw AssertionError("expected BroadcastFailed")
+    } catch (error: TransactionError.BroadcastFailed) {
+        error
+    }
+
+    private suspend fun nodeError(request: suspend () -> Unit): NodeResponseError = try {
+        request()
+        throw AssertionError("expected NodeResponseError")
+    } catch (error: NodeResponseError) {
+        error
     }
 
     @Test
@@ -385,5 +487,15 @@ class TronGridProviderTest {
         provider.fetch(BlockNumberJsonRpc())
 
         assertTrue("EventListener.Factory must be invoked for the request", factory.count.get() > 0)
+    }
+
+    private companion object {
+        val SIGNED_TRANSACTION = SignedTransaction(
+            visible = false,
+            txID = "abc",
+            raw_data = RawData(emptyList(), "0000", "00000000", 1, 1, null),
+            raw_data_hex = "00",
+            signature = listOf("00"),
+        )
     }
 }

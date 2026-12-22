@@ -27,6 +27,7 @@ import io.horizontalsystems.tronkit.models.SignedRawTronTransaction
 import io.horizontalsystems.tronkit.models.TransactionSource
 import io.horizontalsystems.tronkit.models.TransferContract
 import io.horizontalsystems.tronkit.models.TriggerSmartContract
+import io.horizontalsystems.tronkit.network.BroadcastAttempts
 import io.horizontalsystems.tronkit.network.ConnectionManager
 import io.horizontalsystems.tronkit.network.CreatedTransaction
 import io.horizontalsystems.tronkit.network.FailoverNodeProvider
@@ -58,6 +59,8 @@ import org.bouncycastle.jce.provider.BouncyCastleProvider
 import java.math.BigInteger
 import java.security.Security
 import java.util.Objects
+import java.util.logging.Level
+import java.util.logging.Logger
 
 class TronKit(
     val address: Address,
@@ -72,6 +75,7 @@ class TronKit(
     private val chainParameterManager: ChainParameterManager,
     private val allowanceManager: AllowanceManager
 ) {
+    private val logger = Logger.getLogger("TronKit")
     private var started = false
     private var scope: CoroutineScope? = null
 
@@ -321,8 +325,17 @@ class TronKit(
 
     suspend fun send(createdTransaction: CreatedTransaction, signer: Signer): String {
         val txId = transactionSender.broadcastTransaction(createdTransaction, signer)
-        transactionManager.handle(createdTransaction)
+        rememberSent(createdTransaction)
         return txId
+    }
+
+    // The transaction is already out: reporting a storage failure as a failed send invites a second transfer.
+    private fun rememberSent(createdTransaction: CreatedTransaction) {
+        try {
+            transactionManager.handle(createdTransaction)
+        } catch (error: Exception) {
+            logger.log(Level.WARNING, "Failed to record a sent transaction", error)
+        }
     }
 
     fun statusInfo(): Map<String, Any> {
@@ -378,8 +391,14 @@ class TronKit(
         class BroadcastFailed(
             val code: String,
             override val message: String?,
-            val txId: String?
-        ) : TransactionError()
+            val txId: String?,
+            /** No node can hold the transaction, whatever other nodes and retries were tried in this call. */
+            val certainlyNotTaken: Boolean = false,
+        ) : TransactionError() {
+            /** The network refused the transaction itself, so it will not land. */
+            val isRejected: Boolean
+                get() = certainlyNotTaken && code in BroadcastAttempts.REJECTED_CODES
+        }
 
         /** The broadcast failed and the transaction was not found on chain afterwards: it may still land. */
         class BroadcastUnconfirmed(

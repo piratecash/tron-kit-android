@@ -6,6 +6,7 @@ import io.horizontalsystems.tronkit.models.RawTransactionBroadcastRecord
 import io.horizontalsystems.tronkit.models.RawTransactionBroadcastResult
 import io.horizontalsystems.tronkit.models.RawTransactionBroadcastStatus
 import io.horizontalsystems.tronkit.models.RawTransactionRetryMetadata
+import io.horizontalsystems.tronkit.network.BroadcastAttempts
 import io.horizontalsystems.tronkit.network.INodeApiProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
@@ -109,7 +110,7 @@ class RawTransactionBroadcaster(
                 throw error
             } catch (error: Throwable) {
                 when {
-                    error.isKnownSubmitted(decoded.txId) || error.isPermanent() ->
+                    error.isKnownSubmitted(decoded.txId, canRetry = true) || error.isPermanent() ->
                         storage.deleteRawTransactionBroadcastRecord(record.txId)
                     else -> storage.updateRawTransactionBroadcastRecord(record.retried(now))
                 }
@@ -126,8 +127,15 @@ class RawTransactionBroadcaster(
         retryMetadata: RawTransactionRetryMetadata?,
         now: Long
     ): RawTransactionBroadcastResult {
-        if (error.isKnownSubmitted(decoded.txId) || deliveryCheck.isDelivered(error, decoded.txId)) {
+        if (error.isKnownSubmitted(decoded.txId, canRetry = retryMetadata != null) ||
+            deliveryCheck.isDelivered(error, decoded.txId)
+        ) {
             return RawTransactionBroadcastResult(decoded.txId, RawTransactionBroadcastStatus.AlreadyKnown)
+        }
+
+        // Still sent by the queue, and an earlier attempt may have reached a node: not a final refusal.
+        if (isQueued(decoded.txId, now)) {
+            return RawTransactionBroadcastResult(decoded.txId, RawTransactionBroadcastStatus.Queued)
         }
 
         if (error.isPermanent() || retryMetadata == null) throw error
@@ -145,6 +153,9 @@ class RawTransactionBroadcaster(
 
         return RawTransactionBroadcastResult(decoded.txId, RawTransactionBroadcastStatus.Queued)
     }
+
+    private fun isQueued(txId: String, now: Long): Boolean =
+        storage.rawTransactionBroadcastRecordsDue(lastAttemptBefore = now, now = now).any { it.txId == txId }
 
     private suspend fun send(decoded: DecodedRawTransaction) {
         val rpcTxId = withTimeout(networkTimeoutMs) {
@@ -169,9 +180,13 @@ class RawTransactionBroadcaster(
         }
     }
 
-    private fun Throwable.isKnownSubmitted(txId: String): Boolean {
-        return this is TransactionError.BroadcastFailed &&
-                (code == DeliveryCheck.CODE_DUP_TRANSACTION || this.txId?.equals(txId, ignoreCase = true) == true)
+    // java-tron echoes the txid in refusals too, so the echo alone does not mean delivery.
+    // With an unclear outcome it is only a reason to repeat the same bytes, when that is possible.
+    private fun Throwable.isKnownSubmitted(txId: String, canRetry: Boolean): Boolean {
+        if (this !is TransactionError.BroadcastFailed) return false
+        if (code == DeliveryCheck.CODE_DUP_TRANSACTION) return true
+        val notTaken = certainlyNotTaken || canRetry && !isPermanent() && code in BroadcastAttempts.NOT_TAKEN_CODES
+        return !notTaken && this.txId?.equals(txId, ignoreCase = true) == true
     }
 
     private fun Throwable.isPermanent(): Boolean {

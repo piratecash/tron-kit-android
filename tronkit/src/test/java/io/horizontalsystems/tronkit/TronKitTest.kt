@@ -17,10 +17,12 @@ import io.horizontalsystems.tronkit.transaction.TransactionManager
 import io.horizontalsystems.tronkit.transaction.TransactionSender
 import io.mockk.coEvery
 import io.mockk.coVerify
+import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
 import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -50,6 +52,14 @@ class TronKitTest {
 
         coVerify { transactionSender.broadcastTransaction(CREATED_TRANSACTION, signer) }
         verify { transactionManager.handle(CREATED_TRANSACTION) }
+    }
+
+    @Test
+    fun send_storageFailsAfterBroadcast_returnsTxId() = runTest {
+        coEvery { transactionSender.broadcastTransaction(CREATED_TRANSACTION, signer) } returns TX_ID
+        every { transactionManager.handle(CREATED_TRANSACTION) } throws IllegalStateException("database")
+
+        assertEquals(TX_ID, tronKit.send(CREATED_TRANSACTION, signer))
     }
 
     companion object {

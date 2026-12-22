@@ -1,13 +1,19 @@
 package io.horizontalsystems.tronkit.transaction
 
+import com.google.gson.Gson
+import io.horizontalsystems.tronkit.TronKit.TransactionError
 import io.horizontalsystems.tronkit.models.AccountResources
 import io.horizontalsystems.tronkit.models.AccountStatus
 import io.horizontalsystems.tronkit.models.Address
+import io.horizontalsystems.tronkit.models.Contract
 import io.horizontalsystems.tronkit.models.ContractInfo
 import io.horizontalsystems.tronkit.models.TransferContract
 import io.horizontalsystems.tronkit.models.TriggerSmartContract
+import io.horizontalsystems.tronkit.network.ContractRaw
 import io.horizontalsystems.tronkit.network.INodeApiProvider
 import io.horizontalsystems.tronkit.network.NodeAccountResponse
+import io.horizontalsystems.tronkit.network.NodeResponseError
+import io.horizontalsystems.tronkit.network.Parameter
 import io.horizontalsystems.tronkit.network.TronGridProvider
 import io.horizontalsystems.tronkit.sync.ChainParameterManager
 import io.mockk.coEvery
@@ -96,6 +102,34 @@ class FeeProviderTest {
                 parameter = "00000000"
             )
         }
+    }
+
+    @Test
+    fun estimateFee_fallbackCallReverts_throwsNodeError() = runTest {
+        val revert = NodeResponseError("triggerConstantContract error: CONTRACT_EXE_ERROR - REVERT", "CONTRACT_EXE_ERROR")
+        coEvery { apiProvider.estimateEnergy(any(), any(), any(), any()) } throws
+            NodeResponseError("estimateEnergy error: this node does not support estimate energy")
+        coEvery { apiProvider.triggerConstantContract(any(), any(), any(), any()) } throws revert
+
+        val thrownError = runCatching { feeProvider.estimateFee(triggerSmartContract) }.exceptionOrNull()
+
+        assertSame(revert, thrownError)
+    }
+
+    @Test
+    fun estimateFee_rawCallDataWithoutSelector_noFunctionSelectorBeforeAnyRequest() = runTest {
+        val raw = ContractRaw(
+            type = "TriggerSmartContract",
+            parameter = Gson().fromJson(
+                """{"value":{"data":"a9059cbb00","owner_address":"${ownerAddress.hex}","contract_address":"${contractAddress.hex}"},"type_url":""}""",
+                Parameter::class.java,
+            ),
+        )
+
+        val thrownError = runCatching { feeProvider.estimateFee(requireNotNull(Contract.from(raw))) }.exceptionOrNull()
+
+        assertTrue(thrownError is TransactionError.NoFunctionSelector)
+        coVerify(exactly = 0) { apiProvider.estimateEnergy(any(), any(), any(), any()) }
     }
 
     @Test

@@ -1,5 +1,6 @@
 package io.horizontalsystems.tronkit.network
 
+import io.horizontalsystems.tronkit.TronKit.TransactionError
 import io.horizontalsystems.tronkit.models.Address
 import io.horizontalsystems.tronkit.models.RpcSource
 import io.horizontalsystems.tronkit.models.TriggerSmartContract
@@ -14,6 +15,7 @@ import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -126,6 +128,143 @@ class FailoverNodeProviderTest {
             assertEquals("createTransaction error: balance is not sufficient", error.message)
         }
         assertEquals(0, second.server.requestCount)
+    }
+
+    @Test
+    fun everyNodeCall_firstAnswersError_answersFromSecond() = runBlocking {
+        nodeCalls.forEach { call ->
+            second.answer(call.path, call.healthyAnswer)
+            NODE_ERRORS.forEach { text ->
+                first.answer(call.path, """{"Error":"$text"}""")
+                assertEquals(call.path, call.expected, call.request(provider()))
+            }
+        }
+    }
+
+    @Test
+    fun everyNodeCall_bothAnswerError_throwsWithNodeText() = runBlocking {
+        nodeCalls.forEach { call ->
+            NODE_ERRORS.forEach { text ->
+                listOf(first, second).forEach { it.answer(call.path, """{"Error":"$text"}""") }
+                try {
+                    call.request(provider())
+                    fail("expected NodeResponseError for ${call.path}")
+                } catch (error: NodeResponseError) {
+                    assertTrue(call.path, error.isNodeState)
+                    assertTrue(call.path, error.message.orEmpty().endsWith(" error: $text"))
+                }
+            }
+        }
+    }
+
+    private class NodeCall(
+        val path: String,
+        val healthyAnswer: String,
+        val expected: Any,
+        val request: suspend (FailoverNodeProvider) -> Any?,
+    )
+
+    private val nodeCalls = listOf(
+        NodeCall(JSON_RPC, BLOCK_NUMBER, 4660L) { it.fetch(BlockNumberJsonRpc()) },
+        NodeCall("/wallet/getaccount", """{"address":"41aa","balance":7}""", 7L) {
+            it.fetchAccount(OWNER_HEX)?.balance?.toLong()
+        },
+        NodeCall("/wallet/getchainparameters", """{"chainParameter":[{"key":"getEnergyFee","value":100}]}""", 100L) {
+            it.fetchChainParameters().single().value
+        },
+        NodeCall(
+            "/wallet/getnowblock",
+            """{"blockID":"b","block_header":{"raw_data":{"number":5,"timestamp":6}}}""",
+            NowBlock(number = 5, blockId = "b", timestamp = 6),
+        ) { it.getNowBlock() },
+        NodeCall("/wallet/createtransaction", """{"txID":"abc"}""", "abc") {
+            it.createTransaction(OWNER_HEX, CONTRACT_HEX, BigInteger.ONE).txID
+        },
+        NodeCall("/wallet/triggersmartcontract", """{"result":{"result":true},"transaction":{"txID":"abc"}}""", "abc") {
+            it.triggerSmartContract(OWNER_HEX, CONTRACT_HEX, "f()", "", 0, 1).txID
+        },
+        NodeCall("/wallet/estimateenergy", """{"result":{"result":true},"energy_required":9}""", 9L) {
+            it.estimateEnergy(OWNER_HEX, CONTRACT_HEX, "f()", "")
+        },
+        NodeCall("/wallet/triggerconstantcontract", """{"result":{"result":true},"energy_used":8}""", 8L) {
+            it.triggerConstantContract(OWNER_HEX, CONTRACT_HEX, "f()", "")
+        },
+        NodeCall("/wallet/getaccountresource", """{"freeNetLimit":600}""", 600L) {
+            it.getAccountResource(OWNER_HEX).freeBandwidth.available
+        },
+        NodeCall("/wallet/getcontract", """{"consume_user_resource_percent":30}""", 30L) {
+            it.getContract(CONTRACT_HEX).consumeUserResourcePercent
+        },
+        NodeCall("/wallet/gettransactioninfobyid", """{"blockNumber":3}""", 3L) {
+            it.getTransactionInfoById("abc")?.blockNumber
+        },
+        NodeCall(BROADCAST, """{"result":true,"txid":"abc"}""", "abc") { it.broadcastTransaction(signedTransaction()) },
+    )
+
+    // --- what a refusal proves about the whole broadcast call ---
+
+    @Test
+    fun broadcast_firstLosesAnswerSecondRefuses_isNotRejected() = runBlocking {
+        first.answers[BROADCAST] = MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
+
+        assertFalse(errorAfterSecondRefuses().isRejected)
+    }
+
+    @Test
+    fun broadcast_firstFailsInsideSecondRefuses_isNotRejected() = runBlocking {
+        first.answers[BROADCAST] = MockResponse().setResponseCode(503)
+        assertFalse("503", errorAfterSecondRefuses().isRejected)
+
+        listOf("""{"Error":"internal server error"}""", refusal("NOT_ENOUGH_EFFECTIVE_CONNECTION")).forEach { body ->
+            first.answer(BROADCAST, body)
+            assertFalse(body, errorAfterSecondRefuses().isRejected)
+        }
+    }
+
+    @Test
+    fun broadcast_firstNeverTookItSecondRefuses_isRejected() = runBlocking {
+        listOf("""{"Error":"lack of computing resources"}""", refusal("SERVER_BUSY")).forEach { body ->
+            first.answer(BROADCAST, body)
+            assertTrue(body, errorAfterSecondRefuses().isRejected)
+        }
+
+        first.server.shutdown()
+        assertTrue("unreachable", errorAfterSecondRefuses().isRejected)
+    }
+
+    @Test
+    fun broadcast_oneOfNodesMayHoldIt_isNotCertainlyNotTakenInAnyOrder() = runBlocking {
+        val codes = listOf("SERVER_BUSY", "NOT_ENOUGH_EFFECTIVE_CONNECTION")
+
+        listOf(codes, codes.reversed()).forEach { (firstCode, secondCode) ->
+            first.answer(BROADCAST, refusal(firstCode))
+            second.answer(BROADCAST, refusal(secondCode))
+            assertFalse(firstCode, broadcastError().certainlyNotTaken)
+        }
+    }
+
+    @Test
+    fun broadcast_bothBusy_isCertainlyNotTakenButNotRejected() = runBlocking {
+        listOf(first, second).forEach { it.answer(BROADCAST, refusal("SERVER_BUSY")) }
+
+        val error = broadcastError()
+
+        assertTrue(error.certainlyNotTaken)
+        assertFalse(error.isRejected)
+    }
+
+    private fun refusal(code: String) = """{"result":false,"code":"$code","message":"","txid":"abc"}"""
+
+    private suspend fun errorAfterSecondRefuses(): TransactionError.BroadcastFailed {
+        second.answer(BROADCAST, refusal("CONTRACT_VALIDATE_ERROR"))
+        return broadcastError().also { assertEquals("CONTRACT_VALIDATE_ERROR", it.code) }
+    }
+
+    private suspend fun broadcastError(): TransactionError.BroadcastFailed = try {
+        provider().broadcastTransaction(signedTransaction())
+        throw AssertionError("expected BroadcastFailed")
+    } catch (error: TransactionError.BroadcastFailed) {
+        error
     }
 
     @Test
@@ -246,6 +385,12 @@ class FailoverNodeProviderTest {
     )
 
     private companion object {
+        // java-tron 4.8.3 and 4.8.2 spell the limiter's refusal differently.
+        val NODE_ERRORS = listOf(
+            "lack of computing resources",
+            "class java.lang.IllegalAccessException : lack of computing resources",
+            "internal server error",
+        )
         const val JSON_RPC = "/jsonrpc"
         const val BROADCAST = "/wallet/broadcasttransaction"
         const val GET_TRANSACTION = "/wallet/gettransactionbyid"

@@ -72,8 +72,10 @@ class TransactionSender(
             throw error
         } catch (error: Throwable) {
             // Any failure may hide a POST that reached a node (transport retries, key rotation, failover),
-            // so only finding the transaction proves the outcome either way.
+            // so only a refusal of every POST or finding the transaction proves the outcome.
+            // The lookup also covers a gateway that repeats a POST behind our back.
             if (!error.isDuplicateTransaction() && !deliveryCheck.awaitOnChain(createdTransaction.txID)) {
+                if (error is TransactionError.BroadcastFailed && error.isRejected) throw error
                 throw TransactionError.BroadcastUnconfirmed(createdTransaction.txID.lowercase(), error)
             }
         }
