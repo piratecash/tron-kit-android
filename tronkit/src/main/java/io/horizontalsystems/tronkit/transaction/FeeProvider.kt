@@ -2,6 +2,7 @@ package io.horizontalsystems.tronkit.transaction
 
 import com.google.protobuf.ByteString
 import io.horizontalsystems.tronkit.TronKit
+import io.horizontalsystems.tronkit.hexStringToByteArray
 import io.horizontalsystems.tronkit.models.AccountResources
 import io.horizontalsystems.tronkit.models.AccountStatus
 import io.horizontalsystems.tronkit.models.Address
@@ -9,6 +10,7 @@ import io.horizontalsystems.tronkit.models.Contract
 import io.horizontalsystems.tronkit.models.TransferAssetContract
 import io.horizontalsystems.tronkit.models.TransferContract
 import io.horizontalsystems.tronkit.models.TriggerSmartContract
+import io.horizontalsystems.tronkit.network.CreatedTransaction
 import io.horizontalsystems.tronkit.network.INodeApiProvider
 import io.horizontalsystems.tronkit.sync.ChainParameterManager
 import kotlinx.coroutines.CancellationException
@@ -25,6 +27,7 @@ sealed class Fee {
             is AccountActivation -> amount
             is Bandwidth -> if (source == Bandwidth.Source.Burn) burnInSuns else 0
             is Energy -> (required - fromAccount - fromContract) * price
+            is Memo -> amount
         }
 
     data class Bandwidth(
@@ -49,6 +52,10 @@ sealed class Fee {
 
     data class AccountActivation(
         val amount: Long //sun current 1TRX
+    ) : Fee()
+
+    data class Memo(
+        val amount: Long //sun
     ) : Fee()
 
 }
@@ -82,7 +89,7 @@ class FeeProvider(
         )
     }
 
-    private fun estimateBandwidth(contract: Contract, feeLimit: Long): Long {
+    private fun estimateBandwidth(contract: Contract, feeLimit: Long, memo: ByteString): Long {
         val transactionBuilder = Transaction.newBuilder()
 
         transactionBuilder.setRawData(
@@ -93,6 +100,7 @@ class FeeProvider(
                 .setRefBlockBytes(ByteString.copyFrom(ByteArray(2)))
                 .setRefBlockHash(ByteString.copyFrom(ByteArray(8)))
                 .setFeeLimit(feeLimit)
+                .setData(memo)
         )
             .addSignature(ByteString.copyFrom(ByteArray(65)))
             .clearRet()
@@ -133,17 +141,37 @@ class FeeProvider(
         return message.contains("does not support estimate energy", ignoreCase = true)
     }
 
-    suspend fun estimateFee(contract: Contract): List<Fee> = when (contract) {
-        is TransferContract -> transferFees(contract, contract.ownerAddress, contract.toAddress)
-        is TransferAssetContract -> transferFees(contract, contract.ownerAddress, contract.toAddress)
-        is TriggerSmartContract -> smartContractFees(contract)
+    suspend fun estimateFee(contract: Contract): List<Fee> = estimateFee(contract, memo = ByteString.EMPTY)
+
+    suspend fun estimateFee(createdTransaction: CreatedTransaction): List<Fee> {
+        val contract = Contract.from(createdTransaction.raw_data.contract.firstOrNull())
+            ?: throw IllegalStateException("No contract!")
+        return estimateFee(contract, createdTransaction.memoBytes()) + listOfNotNull(memoFee(createdTransaction))
+    }
+
+    fun memoFee(createdTransaction: CreatedTransaction): Fee.Memo? =
+        chainParameterManager.memoFee
+            .takeIf { createdTransaction.hasMemo && it > 0 }
+            ?.let(Fee::Memo)
+
+    private val CreatedTransaction.hasMemo: Boolean
+        get() = !raw_data.data.isNullOrEmpty()
+
+    // From the signed bytes: raw_data.data is hex or plain text depending on `visible`.
+    private fun CreatedTransaction.memoBytes(): ByteString =
+        if (hasMemo) Transaction.raw.parseFrom(raw_data_hex.hexStringToByteArray()).data else ByteString.EMPTY
+
+    private suspend fun estimateFee(contract: Contract, memo: ByteString): List<Fee> = when (contract) {
+        is TransferContract -> transferFees(contract, contract.ownerAddress, contract.toAddress, memo)
+        is TransferAssetContract -> transferFees(contract, contract.ownerAddress, contract.toAddress, memo)
+        is TriggerSmartContract -> smartContractFees(contract, memo)
         else -> throw TronKit.TransactionError.NotSupportedContract(contract)
     }
 
-    private suspend fun transferFees(contract: Contract, owner: Address, recipient: Address): List<Fee> {
+    private suspend fun transferFees(contract: Contract, owner: Address, recipient: Address, memo: ByteString): List<Fee> {
         val recipientActive = isAccountActive(recipient)
         val resources = ownerResources(owner)
-        val points = estimateBandwidth(contract, feeLimit = 0)
+        val points = estimateBandwidth(contract, feeLimit = 0, memo)
 
         if (recipientActive) return listOf(bandwidthFee(points, resources))
 
@@ -153,7 +181,7 @@ class FeeProvider(
         )
     }
 
-    private suspend fun smartContractFees(contract: TriggerSmartContract): List<Fee> {
+    private suspend fun smartContractFees(contract: TriggerSmartContract, memo: ByteString): List<Fee> {
         val required = estimateEnergy(contract)
         val resources = ownerResources(contract.ownerAddress)
         val fromContract = deployerEnergyShare(contract, required)
@@ -163,7 +191,7 @@ class FeeProvider(
             fromAccount = minOf(required - fromContract, resources.energy.available),
             fromContract = fromContract
         )
-        val points = estimateBandwidth(contract, energyFee.feeLimitInSuns)
+        val points = estimateBandwidth(contract, energyFee.feeLimitInSuns, memo)
 
         return listOf(energyFee, bandwidthFee(points, resources))
     }

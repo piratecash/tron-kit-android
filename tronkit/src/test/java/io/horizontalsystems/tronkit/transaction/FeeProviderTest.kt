@@ -1,7 +1,9 @@
 package io.horizontalsystems.tronkit.transaction
 
 import com.google.gson.Gson
+import com.google.protobuf.ByteString
 import io.horizontalsystems.tronkit.TronKit.TransactionError
+import io.horizontalsystems.tronkit.hexStringToByteArray
 import io.horizontalsystems.tronkit.models.AccountResources
 import io.horizontalsystems.tronkit.models.AccountStatus
 import io.horizontalsystems.tronkit.models.Address
@@ -10,6 +12,7 @@ import io.horizontalsystems.tronkit.models.ContractInfo
 import io.horizontalsystems.tronkit.models.TransferContract
 import io.horizontalsystems.tronkit.models.TriggerSmartContract
 import io.horizontalsystems.tronkit.network.ContractRaw
+import io.horizontalsystems.tronkit.network.CreatedTransaction
 import io.horizontalsystems.tronkit.network.INodeApiProvider
 import io.horizontalsystems.tronkit.network.NodeAccountResponse
 import io.horizontalsystems.tronkit.network.NodeResponseError
@@ -30,6 +33,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.tron.protos.Protocol.Transaction
 import java.math.BigInteger
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -118,15 +122,9 @@ class FeeProviderTest {
 
     @Test
     fun estimateFee_rawCallDataWithoutSelector_noFunctionSelectorBeforeAnyRequest() = runTest {
-        val raw = ContractRaw(
-            type = "TriggerSmartContract",
-            parameter = Gson().fromJson(
-                """{"value":{"data":"a9059cbb00","owner_address":"${ownerAddress.hex}","contract_address":"${contractAddress.hex}"},"type_url":""}""",
-                Parameter::class.java,
-            ),
-        )
+        val contract = requireNotNull(Contract.from(rawCallWithoutSelector()))
 
-        val thrownError = runCatching { feeProvider.estimateFee(requireNotNull(Contract.from(raw))) }.exceptionOrNull()
+        val thrownError = runCatching { feeProvider.estimateFee(contract) }.exceptionOrNull()
 
         assertTrue(thrownError is TransactionError.NoFunctionSelector)
         coVerify(exactly = 0) { apiProvider.estimateEnergy(any(), any(), any(), any()) }
@@ -428,6 +426,85 @@ class FeeProviderTest {
     }
 
     @Test
+    fun estimateFee_createdTransactionWithMemo_countsMemoBytesAndOneMemoFee() = runTest {
+        stubCreatedTransfer(recipientActive = true, resources())
+        val transaction = CreatedTransactionVector.withMemo()
+
+        val fees = feeProvider.estimateFee(transaction)
+
+        val points = signedSize(transaction) + 64
+        assertEquals(points, fees.bandwidth().points)
+        assertEquals(listOf(Fee.Memo(MEMO_FEE)), fees.filterIsInstance<Fee.Memo>())
+        assertEquals(points * 1_000 + MEMO_FEE, fees.sumOf { it.feeInSuns })
+    }
+
+    @Test
+    fun estimateFee_createdTransactionWithoutMemo_sameAsContractFee() = runTest {
+        stubCreatedTransfer(recipientActive = true, resources())
+        val transaction = CreatedTransactionVector.withoutMemo()
+
+        val fees = feeProvider.estimateFee(transaction)
+
+        assertEquals(listOf(Fee.Bandwidth(points = signedSize(transaction) + 64, price = 1_000)), fees)
+        assertEquals(feeProvider.estimateFee(createdContract(transaction)), fees)
+        assertNull(feeProvider.memoFee(transaction))
+    }
+
+    @Test
+    fun estimateFee_memoPushesSizeOverFreeQuota_burnsBandwidth() = runTest {
+        val pointsWithoutMemo = signedSize(CreatedTransactionVector.withoutMemo()) + 64
+        stubCreatedTransfer(recipientActive = true, resources(free = pointsWithoutMemo))
+
+        val withoutMemo = feeProvider.estimateFee(CreatedTransactionVector.withoutMemo())
+        val withMemo = feeProvider.estimateFee(CreatedTransactionVector.withMemo())
+
+        assertEquals(Fee.Bandwidth.Source.Free, withoutMemo.bandwidth().source)
+        assertEquals(Fee.Bandwidth.Source.Burn, withMemo.bandwidth().source)
+    }
+
+    @Test
+    fun estimateFee_memoStakedBandwidthCovers_onlyMemoFeeIsBurned() = runTest {
+        stubCreatedTransfer(recipientActive = true, resources(staked = 10_000))
+
+        val fees = feeProvider.estimateFee(CreatedTransactionVector.withMemo())
+
+        assertEquals(Fee.Bandwidth.Source.Staked, fees.bandwidth().source)
+        assertEquals(MEMO_FEE, fees.sumOf { it.feeInSuns })
+    }
+
+    @Test
+    fun estimateFee_memoToUnactivatedRecipient_addsMemoToFlatBurnAndActivation() = runTest {
+        stubCreatedTransfer(recipientActive = false, resources())
+
+        val fees = feeProvider.estimateFee(CreatedTransactionVector.withMemo())
+
+        assertEquals(100_000L + 1_000_000L + MEMO_FEE, fees.sumOf { it.feeInSuns })
+    }
+
+    @Test
+    fun estimateFee_networkMemoFeeIsZero_countsOnlyMemoBytes() = runTest {
+        stubCreatedTransfer(recipientActive = true, resources())
+        every { chainParameterManager.memoFee } returns 0L
+        val transaction = CreatedTransactionVector.withMemo()
+
+        val fees = feeProvider.estimateFee(transaction)
+
+        assertEquals(listOf(Fee.Bandwidth(points = signedSize(transaction) + 64, price = 1_000)), fees)
+    }
+
+    @Test
+    fun memoFee_contractCallWithoutSelector_knownWhenEstimateFails() = runTest {
+        every { chainParameterManager.memoFee } returns MEMO_FEE
+        val transfer = CreatedTransactionVector.withMemo()
+        val contractCall = transfer.copy(raw_data = transfer.raw_data.copy(contract = listOf(rawCallWithoutSelector())))
+
+        val thrownError = runCatching { feeProvider.estimateFee(contractCall) }.exceptionOrNull()
+
+        assertTrue(thrownError is TransactionError.NoFunctionSelector)
+        assertEquals(Fee.Memo(MEMO_FEE), feeProvider.memoFee(contractCall))
+    }
+
+    @Test
     fun accountStatus_neverActivatedAccount_returnsNotActive() = runTest {
         val status = withAccountResponse("{}") { it.accountStatus(ownerAddress) }
 
@@ -492,6 +569,32 @@ class FeeProviderTest {
         coEvery { apiProvider.getContract(contractAddress.hex) } returns contract
     }
 
+    private fun stubCreatedTransfer(recipientActive: Boolean, ownResources: AccountResources) {
+        stubChainParameters()
+        every { chainParameterManager.memoFee } returns MEMO_FEE
+        coEvery { apiProvider.fetchAccount(CreatedTransactionVector.RECIPIENT_HEX) } returns
+            NodeAccountResponse(BigInteger.ZERO).takeIf { recipientActive }
+        coEvery { apiProvider.getAccountResource(CreatedTransactionVector.OWNER_HEX) } returns ownResources
+    }
+
+    private fun createdContract(transaction: CreatedTransaction): Contract =
+        requireNotNull(Contract.from(transaction.raw_data.contract.single()))
+
+    private fun signedSize(transaction: CreatedTransaction): Long = Transaction.newBuilder()
+        .setRawData(Transaction.raw.parseFrom(transaction.raw_data_hex.hexStringToByteArray()))
+        .addSignature(ByteString.copyFrom(ByteArray(65)))
+        .build()
+        .serializedSize
+        .toLong()
+
+    private fun rawCallWithoutSelector() = ContractRaw(
+        type = "TriggerSmartContract",
+        parameter = Gson().fromJson(
+            """{"value":{"data":"a9059cbb00","owner_address":"${ownerAddress.hex}","contract_address":"${contractAddress.hex}"},"type_url":""}""",
+            Parameter::class.java,
+        ),
+    )
+
     private suspend fun transferPoints(): Long {
         stubTransfer(recipientActive = true, resources())
         return feeProvider.estimateFee(transfer).bandwidth().points
@@ -529,5 +632,6 @@ class FeeProviderTest {
     private companion object {
         const val REQUIRED_ENERGY = 100_000L
         const val ENERGY_PRICE = 100L
+        const val MEMO_FEE = 1_500_000L
     }
 }

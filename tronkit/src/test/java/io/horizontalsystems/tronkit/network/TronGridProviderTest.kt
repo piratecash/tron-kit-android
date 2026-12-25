@@ -1,8 +1,10 @@
 package io.horizontalsystems.tronkit.network
 
+import com.google.gson.JsonParser
 import io.horizontalsystems.tronkit.CountingEventListenerFactory
 import io.horizontalsystems.tronkit.TronKit.TransactionError
 import io.horizontalsystems.tronkit.rpc.BlockNumberJsonRpc
+import io.horizontalsystems.tronkit.transaction.CreatedTransactionVector
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -383,6 +385,16 @@ class TronGridProviderTest {
             assertEquals("SIGERROR", e.code)
             assertEquals("signature error", e.message)
         }
+    }
+
+    @Test
+    fun broadcastTransaction_transactionWithMemo_sendsMemoInRawData() = runBlocking {
+        enqueueJson("""{"result":true}""")
+
+        createProvider().broadcastTransaction(CreatedTransactionVector.withMemo(), byteArrayOf(0x01, 0x02))
+
+        val rawData = JsonParser.parseString(server.takeRequest().body.readUtf8()).asJsonObject.getAsJsonObject("raw_data")
+        assertEquals(CreatedTransactionVector.MEMO_HEX, rawData.get("data").asString)
     }
 
     @Test

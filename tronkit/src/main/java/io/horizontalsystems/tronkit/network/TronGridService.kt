@@ -472,7 +472,9 @@ data class RawData(
     val ref_block_hash: String,
     val expiration: Long,
     val timestamp: Long,
-    val fee_limit: Long?
+    val fee_limit: Long?,
+    // The memo. The node builds the transaction from this object, so a field missing here is lost on broadcast.
+    val data: String? = null
 )
 
 data class ContractRaw(

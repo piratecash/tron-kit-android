@@ -211,8 +211,12 @@ class TronKit(
     }
 
     suspend fun estimateFee(createdTransaction: CreatedTransaction): List<Fee> {
-        val contract = Contract.from(createdTransaction.raw_data.contract.firstOrNull())
-        return contract?.let { feeProvider.estimateFee(it) } ?: throw IllegalStateException("No contract!")
+        return feeProvider.estimateFee(createdTransaction)
+    }
+
+    // Known without the network, so it is there even when the rest of the fee cannot be estimated.
+    fun memoFee(createdTransaction: CreatedTransaction): Fee.Memo? {
+        return feeProvider.memoFee(createdTransaction)
     }
 
     fun accountActivationFees(): List<Fee> {
