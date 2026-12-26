@@ -19,7 +19,4 @@ interface BalanceDao {
 
     @Query("DELETE FROM Balance WHERE id LIKE 'TRC20|%'")
     fun deleteTrc20Balances()
-
-    @Query("SELECT id FROM Balance WHERE id LIKE 'TRC20|%'")
-    fun getTrc20Ids(): List<String>
 }

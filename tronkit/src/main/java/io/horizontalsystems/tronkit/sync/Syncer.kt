@@ -14,6 +14,7 @@ import io.horizontalsystems.tronkit.rpc.BlockNumberJsonRpc
 import io.horizontalsystems.tronkit.rpc.CallJsonRpc
 import io.horizontalsystems.tronkit.rpc.DefaultBlockParameter
 import io.horizontalsystems.tronkit.toHexString
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -136,6 +137,8 @@ class Syncer(
         if (history != null) {
             try {
                 syncAccountViaHistory(history)
+            } catch (error: CancellationException) {
+                throw error
             } catch (_: Throwable) {
                 historyFailedAt = timeSource.markNow()
                 syncAccountViaRpc()
@@ -153,29 +156,30 @@ class Syncer(
         historyFailedAt?.let { it.elapsedNow() < FailoverNodeProvider.PREFERRED_TTL } == true
 
     private suspend fun syncAccountViaHistory(provider: IHistoryProvider) {
-        try {
-            val accountInfo = provider.fetchAccountInfo(address.base58)
-            accountInfoManager.handle(accountInfo)
-
-            for (tokenAddress in accountInfoManager.trc20AddressesToSync()) {
-                if (accountInfo.trc20Balances.none { it.contractAddress == tokenAddress.hex }) {
-                    accountInfoManager.handle(BigInteger.ZERO, tokenAddress)
-                }
-            }
+        val accountInfo = try {
+            provider.fetchAccountInfo(address.base58)
         } catch (_: IHistoryProvider.RequestError.FailedToFetchAccountInfo) {
             accountInfoManager.handleInactiveAccount()
+            syncTrc20BalancesViaRpc()
+            return
         }
+
+        accountInfoManager.handle(accountInfo)
     }
 
     private suspend fun syncAccountViaRpc() {
         val account = nodeApiProvider.fetchAccount(address.hex)
         if (account == null) {
             accountInfoManager.handleInactiveAccount()
-            return
+        } else {
+            accountInfoManager.handle(account.balance)
         }
 
-        accountInfoManager.handle(account.balance)
+        syncTrc20BalancesViaRpc()
+    }
 
+    // An account that never received TRX is inactive, yet it can hold TRC-20 tokens.
+    private suspend fun syncTrc20BalancesViaRpc() {
         for (tokenAddress in accountInfoManager.trc20AddressesToSync()) {
             try {
                 val methodData = BalanceOfMethod(address).encodedABI()
@@ -189,8 +193,10 @@ class Syncer(
                     val balance = BigInteger(1, response.sliceArray(0..31))
                     accountInfoManager.handle(balance, tokenAddress)
                 }
-            } catch (_: Exception) {
-                // Skip failed balanceOf calls
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Throwable) {
+                // Skip failed balanceOf calls; JsonRpc.ResponseError is not an Exception
             }
         }
     }
