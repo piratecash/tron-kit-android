@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import io.horizontalsystems.tronkit.logWarning
 
 actual class ConnectionManager actual constructor(context: Context) {
 
@@ -15,20 +16,20 @@ actual class ConnectionManager actual constructor(context: Context) {
     private val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
     actual var listener: Listener? = null
-    actual var isConnected = getInitialConnectionStatus()
+    actual var isConnected = false
     private var hasValidInternet = false
     private var hasConnection = false
     private var callback = ConnectionStatusCallback()
 
     init {
-        connectivityManager.registerNetworkCallback(NetworkRequest.Builder().build(), callback)
+        start()
     }
 
     private fun getInitialConnectionStatus(): Boolean {
-        val network = connectivityManager.activeNetwork ?: return false
+        val network = connectivityManager.activeNetwork
 
-        hasConnection = true
-        val capabilities = connectivityManager.getNetworkCapabilities(network)
+        hasConnection = network != null
+        val capabilities = network?.let { connectivityManager.getNetworkCapabilities(it) }
         hasValidInternet = capabilities?.let {
             it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && it.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
         } ?: false
@@ -69,6 +70,19 @@ actual class ConnectionManager actual constructor(context: Context) {
         isConnected = hasConnection && hasValidInternet
         if (oldValue != isConnected) {
             listener?.onConnectionChange()
+        }
+    }
+
+    actual fun start() {
+        stop() // to avoid double registration
+
+        // The networks could have changed while nobody listened, so nothing is kept from the previous subscription.
+        callback = ConnectionStatusCallback()
+        isConnected = getInitialConnectionStatus()
+        try {
+            connectivityManager.registerNetworkCallback(NetworkRequest.Builder().build(), callback)
+        } catch (error: Exception) {
+            logWarning("Failed to subscribe to connectivity changes", error)
         }
     }
 

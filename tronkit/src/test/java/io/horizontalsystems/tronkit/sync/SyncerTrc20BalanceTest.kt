@@ -239,6 +239,7 @@ class SyncerTrc20BalanceTest {
         chainParameterManager = mockk(relaxed = true),
         transactionSyncer = null,
         storage = storage,
+        sentTransactionTracker = mockk(relaxed = true),
     ).also { it.start(scope) }
 
     private fun Syncer.syncNow() {

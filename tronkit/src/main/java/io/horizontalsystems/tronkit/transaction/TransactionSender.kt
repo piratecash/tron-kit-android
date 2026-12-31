@@ -64,8 +64,8 @@ class TransactionSender(
 
     suspend fun getNowBlock() = nodeApiProvider.getNowBlock()
 
-    suspend fun broadcastTransaction(createdTransaction: CreatedTransaction, signer: Signer): String {
-        val signedTransaction = signTransaction(createdTransaction, signer)
+    suspend fun broadcastTransaction(signedTransaction: SignedTransaction): String {
+        val txId = signedTransaction.txID.lowercase()
         try {
             nodeApiProvider.broadcastTransaction(signedTransaction)
         } catch (error: CancellationException) {
@@ -74,12 +74,12 @@ class TransactionSender(
             // Any failure may hide a POST that reached a node (transport retries, key rotation, failover),
             // so only a refusal of every POST or finding the transaction proves the outcome.
             // The lookup also covers a gateway that repeats a POST behind our back.
-            if (!error.isDuplicateTransaction() && !deliveryCheck.awaitOnChain(createdTransaction.txID)) {
+            if (!error.isDuplicateTransaction() && !deliveryCheck.awaitKnownToNode(txId)) {
                 if (error is TransactionError.BroadcastFailed && error.isRejected) throw error
-                throw TransactionError.BroadcastUnconfirmed(createdTransaction.txID.lowercase(), error)
+                throw TransactionError.BroadcastUnconfirmed(txId, error)
             }
         }
-        return createdTransaction.txID.lowercase()
+        return txId
     }
 
     internal fun signedRawTransaction(createdTransaction: CreatedTransaction, signer: Signer) =

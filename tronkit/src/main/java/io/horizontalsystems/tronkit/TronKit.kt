@@ -21,6 +21,7 @@ import io.horizontalsystems.tronkit.models.Address
 import io.horizontalsystems.tronkit.models.Contract
 import io.horizontalsystems.tronkit.models.FullTransaction
 import io.horizontalsystems.tronkit.models.RawTransactionBroadcastResult
+import io.horizontalsystems.tronkit.models.RawTransactionBroadcastStatus
 import io.horizontalsystems.tronkit.models.RawTransactionRetryMetadata
 import io.horizontalsystems.tronkit.models.RpcSource
 import io.horizontalsystems.tronkit.models.SignedRawTronTransaction
@@ -34,6 +35,7 @@ import io.horizontalsystems.tronkit.network.FailoverNodeProvider
 import io.horizontalsystems.tronkit.network.NowBlock
 import io.horizontalsystems.tronkit.network.IHistoryProvider
 import io.horizontalsystems.tronkit.network.Network
+import io.horizontalsystems.tronkit.network.SignedTransaction
 import io.horizontalsystems.tronkit.network.TronGridProvider
 import io.horizontalsystems.tronkit.network.TronScanProvider
 import io.horizontalsystems.tronkit.sync.ChainParameterManager
@@ -44,9 +46,11 @@ import io.horizontalsystems.tronkit.transaction.Fee
 import io.horizontalsystems.tronkit.transaction.FeeProvider
 import io.horizontalsystems.tronkit.transaction.OfflineTransactionBuilder
 import io.horizontalsystems.tronkit.transaction.RawTransactionBroadcaster
+import io.horizontalsystems.tronkit.transaction.SentTransactionTracker
 import io.horizontalsystems.tronkit.transaction.Signer
 import io.horizontalsystems.tronkit.transaction.TransactionManager
 import io.horizontalsystems.tronkit.transaction.TransactionSender
+import io.horizontalsystems.tronkit.transaction.logFailure
 import io.horizontalsystems.tronkit.transaction.withExtendedExpiration
 import okhttp3.EventListener
 import kotlinx.coroutines.CoroutineScope
@@ -59,8 +63,6 @@ import org.bouncycastle.jce.provider.BouncyCastleProvider
 import java.math.BigInteger
 import java.security.Security
 import java.util.Objects
-import java.util.logging.Level
-import java.util.logging.Logger
 
 class TronKit(
     val address: Address,
@@ -71,11 +73,11 @@ class TronKit(
     private val transactionManager: TransactionManager,
     private val transactionSender: TransactionSender,
     private val rawTransactionBroadcaster: RawTransactionBroadcaster,
+    private val sentTransactionTracker: SentTransactionTracker,
     private val feeProvider: FeeProvider,
     private val chainParameterManager: ChainParameterManager,
     private val allowanceManager: AllowanceManager
 ) {
-    private val logger = Logger.getLogger("TronKit")
     private var started = false
     private var scope: CoroutineScope? = null
 
@@ -136,7 +138,10 @@ class TronKit(
             syncer.start(s)
             transactionSyncer?.start(s)
             transactionSyncer?.sync()
-            s.launch { rawTransactionBroadcaster.retryQueued() }
+            s.launch {
+                sentTransactionTracker.adoptOldRows()
+                sentTransactionTracker.followAll()
+            }
         }
     }
 
@@ -159,7 +164,7 @@ class TronKit(
     fun refresh() {
         syncer.refresh()
         transactionSyncer?.sync()
-        scope?.launch { rawTransactionBroadcaster.retryQueued() }
+        scope?.launch { sentTransactionTracker.followAll() }
     }
 
     fun getTrc20Balance(contractAddress: String): BigInteger {
@@ -320,26 +325,36 @@ class TronKit(
         rawTransaction: ByteArray,
         retryMetadata: RawTransactionRetryMetadata? = null
     ): RawTransactionBroadcastResult {
-        return rawTransactionBroadcaster.broadcast(rawTransaction, retryMetadata)
+        val result = rawTransactionBroadcaster.broadcast(rawTransaction, retryMetadata)
+        if (result.status == RawTransactionBroadcastStatus.Submitted) pushToEveryNode(result.txId)
+        return result
     }
 
     suspend fun retryRawTransactionBroadcasts() {
-        rawTransactionBroadcaster.retryQueued()
+        sentTransactionTracker.followAll()
     }
 
     suspend fun send(createdTransaction: CreatedTransaction, signer: Signer): String {
-        val txId = transactionSender.broadcastTransaction(createdTransaction, signer)
-        rememberSent(createdTransaction)
+        val signedTransaction = transactionSender.signTransaction(createdTransaction, signer)
+        val txId = try {
+            transactionSender.broadcastTransaction(signedTransaction)
+        } catch (error: TransactionError.BroadcastUnconfirmed) {
+            rememberSent(createdTransaction, signedTransaction, error.txId)
+            throw error
+        }
+        rememberSent(createdTransaction, signedTransaction, txId)
         return txId
     }
 
-    // The transaction is already out: reporting a storage failure as a failed send invites a second transfer.
-    private fun rememberSent(createdTransaction: CreatedTransaction) {
-        try {
-            transactionManager.handle(createdTransaction)
-        } catch (error: Exception) {
-            logger.log(Level.WARNING, "Failed to record a sent transaction", error)
-        }
+    private fun rememberSent(createdTransaction: CreatedTransaction, signedTransaction: SignedTransaction, txId: String) {
+        // Tracked first: a row without tracked bytes is taken for one of an earlier version.
+        logFailure { sentTransactionTracker.track(signedTransaction) }
+        logFailure { transactionManager.handle(createdTransaction) }
+        pushToEveryNode(txId)
+    }
+
+    private fun pushToEveryNode(txId: String) {
+        scope?.launch { sentTransactionTracker.push(txId) }
     }
 
     fun statusInfo(): Map<String, Any> {
@@ -492,7 +507,8 @@ class TronKit(
             eventListenerFactory: EventListener.Factory? = null,
             nameResolver: DatabaseNameResolver = DatabaseNameResolver.Identity,
         ): TronKit {
-            val nodeProvider = FailoverNodeProvider.forSource(rpcSource, eventListenerFactory)
+            val nodes = FailoverNodeProvider.nodes(rpcSource, eventListenerFactory)
+            val nodeProvider = FailoverNodeProvider(nodes)
 
             val historyProvider: IHistoryProvider? = transactionSource?.let { source ->
                 when (source.type) {
@@ -512,6 +528,7 @@ class TronKit(
                 addTransactionDecorator(Trc20TransactionDecorator(address))
             }
             val transactionManager = TransactionManager(address, storage, decorationManager, Gson(), nodeProvider)
+            val sentTransactionTracker = SentTransactionTracker(nodes, storage, transactionManager)
             val chainParameterManager = ChainParameterManager(nodeProvider, storage)
 
             val transactionSyncer = historyProvider?.let {
@@ -527,7 +544,8 @@ class TronKit(
                 accountInfoManager = accountInfoManager,
                 chainParameterManager = chainParameterManager,
                 transactionSyncer = transactionSyncer,
-                storage = storage
+                storage = storage,
+                sentTransactionTracker = sentTransactionTracker
             )
 
             val transactionSender = TransactionSender(nodeProvider)
@@ -544,6 +562,7 @@ class TronKit(
                 transactionManager,
                 transactionSender,
                 rawTransactionBroadcaster,
+                sentTransactionTracker,
                 feeProvider,
                 chainParameterManager,
                 allowanceManager

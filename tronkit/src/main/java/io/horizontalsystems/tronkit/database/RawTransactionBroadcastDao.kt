@@ -18,15 +18,9 @@ interface RawTransactionBroadcastDao {
     @Query("DELETE FROM RawTransactionBroadcastRecord WHERE txId = :txId")
     fun delete(txId: String)
 
-    @Query("DELETE FROM RawTransactionBroadcastRecord WHERE expiration <= :now")
-    fun deleteExpired(now: Long)
+    @Query("SELECT * FROM RawTransactionBroadcastRecord WHERE txId = :txId")
+    fun record(txId: String): RawTransactionBroadcastRecord?
 
-    @Query(
-        """
-        SELECT * FROM RawTransactionBroadcastRecord
-        WHERE expiration > :now AND (lastAttemptAt IS NULL OR lastAttemptAt <= :lastAttemptBefore)
-        ORDER BY createdAt ASC
-        """
-    )
-    fun dueRecords(lastAttemptBefore: Long, now: Long): List<RawTransactionBroadcastRecord>
+    @Query("SELECT * FROM RawTransactionBroadcastRecord ORDER BY createdAt ASC")
+    fun records(): List<RawTransactionBroadcastRecord>
 }

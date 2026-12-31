@@ -8,6 +8,7 @@ import io.horizontalsystems.tronkit.models.TransactionTag
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Before
 import org.junit.Test
@@ -129,5 +130,27 @@ class StorageTransactionHistoryTest {
     @Test
     fun getOldestTransactionTimestamp_emptyStorage_returnsNull() {
         assertNull(runBlocking { storage.getOldestTransactionTimestamp(emptyList()) })
+    }
+
+    @Test
+    fun getPendingTransactions_failedAndConfirmed_areExcluded() {
+        storage.saveTransactions(
+            listOf(
+                Transaction(hash(1), 1_000, confirmed = false),
+                Transaction(hash(2), 2_000, confirmed = false, isFailed = true),
+                Transaction(hash(3), 3_000, confirmed = true),
+            )
+        )
+
+        assertEquals(listOf(1_000L), runBlocking { storage.getPendingTransactions(emptyList()) }.map { it.timestamp })
+    }
+
+    @Test
+    fun markUnconfirmedAsFailed_confirmedRow_staysAsItIs() {
+        save(1, 1_000)
+
+        assertFalse(storage.markUnconfirmedAsFailed(hash(1)))
+
+        assertFalse(storage.getTransactions().single().isFailed)
     }
 }

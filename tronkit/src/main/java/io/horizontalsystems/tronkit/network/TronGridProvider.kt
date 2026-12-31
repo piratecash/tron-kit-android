@@ -330,7 +330,10 @@ class TronGridProvider(
 
     override suspend fun getTransactionInfoById(txId: String): TransactionInfo? {
         val response = extensionApi.getTransactionInfoById(GetTransactionByIdRequest(txId)).awaitAnswer("getTransactionInfoById")
-        if (!response.has("blockNumber")) return null
+        if (!response.has("blockNumber")) {
+            if (response.size() == 0) return null
+            throw NodeResponseError("getTransactionInfoById error: unexpected answer", NodeResponseError.NODE_ERROR)
+        }
         val receipt = response.getAsJsonObject("receipt") ?: JsonObject()
         return TransactionInfo(
             fee = response.longOrZero("fee"),
@@ -528,7 +531,8 @@ class TronGridProvider(
         @GET("wallet/getchainparameters")
         fun getChainParameters(): Single<JsonObject>
 
-        @GET("wallet/getnowblock")
+        // The head block without its transactions: `getnowblock` returns the whole block, about 500 KB.
+        @GET("wallet/getblock")
         fun getNowBlock(): Single<JsonObject>
     }
 

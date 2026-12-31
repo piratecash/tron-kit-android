@@ -15,12 +15,14 @@ import io.horizontalsystems.tronkit.network.NodeResponseError
 import io.horizontalsystems.tronkit.network.TronGridProvider
 import io.horizontalsystems.tronkit.rpc.BlockNumberJsonRpc
 import io.horizontalsystems.tronkit.rpc.CallJsonRpc
+import io.horizontalsystems.tronkit.transaction.SentTransactionTracker
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
 import io.mockk.verify
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -52,6 +54,7 @@ class SyncerTest {
     private val chainParameterManager = mockk<ChainParameterManager>(relaxed = true)
     private val transactionSyncer = mockk<TransactionSyncer>(relaxed = true)
     private val storage = mockk<Storage>(relaxed = true)
+    private val sentTransactionTracker = mockk<SentTransactionTracker>(relaxed = true)
 
     private val testDispatcher = UnconfinedTestDispatcher()
     private val testScope = TestScope(testDispatcher)
@@ -82,6 +85,7 @@ class SyncerTest {
             chainParameterManager = chainParameterManager,
             transactionSyncer = transactionSyncer,
             storage = storage,
+            sentTransactionTracker = sentTransactionTracker,
             timeSource = timeSource,
         )
         s.start(testScope)
@@ -116,6 +120,23 @@ class SyncerTest {
         val heightSlot = slot<Long>()
         verify { storage.saveLastBlockHeight(capture(heightSlot)) }
         assertEquals(200L, heightSlot.captured)
+    }
+
+    @Test
+    fun sync_heightRequestFailsOrIsUnchangedOrBusy_followsSentTransactions() = testScope.runTest {
+        coEvery { rpcApiProvider.fetch(any<BlockNumberJsonRpc>()) } throws IOException("network")
+        syncer.sync()
+        coVerify(exactly = 1) { sentTransactionTracker.followAll() }
+
+        coEvery { rpcApiProvider.fetch(any<BlockNumberJsonRpc>()) } returns 100L
+        syncer.sync()
+        coVerify(exactly = 2) { sentTransactionTracker.followAll() }
+
+        val height = CompletableDeferred<Long>()
+        coEvery { rpcApiProvider.fetch(any<BlockNumberJsonRpc>()) } coAnswers { height.await() }
+        repeat(2) { syncer.sync() }
+        coVerify(exactly = 4) { sentTransactionTracker.followAll() }
+        height.complete(100L)
     }
 
     // --- Test 2: same block height sets Synced without account/tx sync ---

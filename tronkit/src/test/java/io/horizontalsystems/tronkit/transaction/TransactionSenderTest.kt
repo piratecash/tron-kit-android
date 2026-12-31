@@ -7,6 +7,7 @@ import io.horizontalsystems.tronkit.network.CreatedTransaction
 import io.horizontalsystems.tronkit.network.INodeApiProvider
 import io.horizontalsystems.tronkit.network.RawData
 import io.horizontalsystems.tronkit.network.SignedTransaction
+import io.horizontalsystems.tronkit.network.signedTransaction
 import io.horizontalsystems.tronkit.toRawHexString
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -18,6 +19,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
@@ -53,13 +55,20 @@ class TransactionSenderTest {
     }
 
     @Test
+    fun signTransaction_signerFails_throwsSignerError() {
+        val signerError = IllegalStateException("device")
+        every { signer.sign(CREATED_TRANSACTION) } throws signerError
+
+        assertSame(signerError, assertThrows(IllegalStateException::class.java) { transactionSender.signTransaction(CREATED_TRANSACTION, signer) })
+    }
+
+    @Test
     fun broadcastTransaction_validTransaction_usesSignedTransaction() = runTest {
         val signedTransactionSlot = slot<SignedTransaction>()
 
-        every { signer.sign(CREATED_TRANSACTION) } returns SIGNATURE
         coEvery { nodeApiProvider.broadcastTransaction(capture(signedTransactionSlot)) } returns TX_ID
 
-        val txId = transactionSender.broadcastTransaction(CREATED_TRANSACTION, signer)
+        val txId = transactionSender.broadcastTransaction(SIGNED_TRANSACTION)
 
         assertEquals(TX_ID, txId)
         assertEquals(listOf(SIGNATURE.toRawHexString()), signedTransactionSlot.captured.signature)
@@ -68,42 +77,37 @@ class TransactionSenderTest {
 
     @Test
     fun broadcastTransaction_duplicateError_returnsTxId() = runTest {
-        every { signer.sign(CREATED_TRANSACTION) } returns SIGNATURE
         coEvery { nodeApiProvider.broadcastTransaction(any<SignedTransaction>()) } throws
             TransactionError.BroadcastFailed("DUP_TRANSACTION_ERROR", "duplicate", null)
 
-        assertEquals(TX_ID, transactionSender.broadcastTransaction(CREATED_TRANSACTION, signer))
+        assertEquals(TX_ID, transactionSender.broadcastTransaction(SIGNED_TRANSACTION))
         coVerify(exactly = 0) { nodeApiProvider.transactionExists(any()) }
     }
 
     @Test
     fun broadcastTransaction_failedButOnChain_returnsTxId() = runTest {
-        every { signer.sign(CREATED_TRANSACTION) } returns SIGNATURE
         coEvery { nodeApiProvider.broadcastTransaction(any<SignedTransaction>()) } throws IOException("network")
         coEvery { nodeApiProvider.transactionExists(TX_ID) } returns true
 
-        assertEquals(TX_ID, transactionSender.broadcastTransaction(CREATED_TRANSACTION, signer))
+        assertEquals(TX_ID, transactionSender.broadcastTransaction(SIGNED_TRANSACTION))
     }
 
     @Test
     fun broadcastTransaction_failedFoundOnThirdLookup_returnsTxId() = runTest {
-        every { signer.sign(CREATED_TRANSACTION) } returns SIGNATURE
         coEvery { nodeApiProvider.broadcastTransaction(any<SignedTransaction>()) } throws IOException("network")
         coEvery { nodeApiProvider.transactionExists(TX_ID) } returnsMany listOf(false, false, true)
 
-        assertEquals(TX_ID, transactionSender.broadcastTransaction(CREATED_TRANSACTION, signer))
+        assertEquals(TX_ID, transactionSender.broadcastTransaction(SIGNED_TRANSACTION))
         coVerify(exactly = 3) { nodeApiProvider.transactionExists(TX_ID) }
     }
 
     @Test
     fun broadcastTransaction_failedNeverOnChain_throwsUnconfirmedAfterLookupWindow() = runTest {
         val originalError = IOException("network")
-        val createdTransaction = CREATED_TRANSACTION.copy(txID = TX_ID.uppercase())
-        every { signer.sign(createdTransaction) } returns SIGNATURE
         coEvery { nodeApiProvider.broadcastTransaction(any<SignedTransaction>()) } throws originalError
         coEvery { nodeApiProvider.transactionExists(any()) } returns false
 
-        val error = broadcastError(createdTransaction) as TransactionError.BroadcastUnconfirmed
+        val error = broadcastError(SIGNED_TRANSACTION.copy(txID = TX_ID.uppercase())) as TransactionError.BroadcastUnconfirmed
 
         assertEquals(TX_ID.lowercase(), error.txId)
         assertSame(originalError, error.cause)
@@ -113,7 +117,6 @@ class TransactionSenderTest {
     @Test
     fun broadcastTransaction_nodeRefusedNotOnChain_throwsUnconfirmedWithRefusal() = runTest {
         val refusal = TransactionError.BroadcastFailed("CONTRACT_VALIDATE_ERROR", "balance is not sufficient", null)
-        every { signer.sign(CREATED_TRANSACTION) } returns SIGNATURE
         coEvery { nodeApiProvider.broadcastTransaction(any<SignedTransaction>()) } throws refusal
         coEvery { nodeApiProvider.transactionExists(TX_ID) } returns false
 
@@ -124,7 +127,6 @@ class TransactionSenderTest {
 
     @Test
     fun broadcastTransaction_rejectedNotOnChain_throwsRefusalAfterLookupWindow() = runTest {
-        every { signer.sign(CREATED_TRANSACTION) } returns SIGNATURE
         coEvery { nodeApiProvider.broadcastTransaction(any<SignedTransaction>()) } throws REJECTION
         coEvery { nodeApiProvider.transactionExists(TX_ID) } returns false
 
@@ -134,16 +136,14 @@ class TransactionSenderTest {
 
     @Test
     fun broadcastTransaction_rejectedButOnChain_returnsTxId() = runTest {
-        every { signer.sign(CREATED_TRANSACTION) } returns SIGNATURE
         coEvery { nodeApiProvider.broadcastTransaction(any<SignedTransaction>()) } throws REJECTION
         coEvery { nodeApiProvider.transactionExists(TX_ID) } returns true
 
-        assertEquals(TX_ID, transactionSender.broadcastTransaction(CREATED_TRANSACTION, signer))
+        assertEquals(TX_ID, transactionSender.broadcastTransaction(SIGNED_TRANSACTION))
     }
 
     @Test
     fun broadcastTransaction_busyNodesNotOnChain_throwsUnconfirmed() = runTest {
-        every { signer.sign(CREATED_TRANSACTION) } returns SIGNATURE
         coEvery { nodeApiProvider.broadcastTransaction(any<SignedTransaction>()) } throws
             TransactionError.BroadcastFailed("SERVER_BUSY", "busy", TX_ID, certainlyNotTaken = true)
         coEvery { nodeApiProvider.transactionExists(TX_ID) } returns false
@@ -153,7 +153,6 @@ class TransactionSenderTest {
 
     @Test
     fun broadcastTransaction_lookupAlwaysFails_throwsUnconfirmed() = runTest {
-        every { signer.sign(CREATED_TRANSACTION) } returns SIGNATURE
         coEvery { nodeApiProvider.broadcastTransaction(any<SignedTransaction>()) } throws IOException("network")
         coEvery { nodeApiProvider.transactionExists(TX_ID) } throws IOException("lookup")
 
@@ -162,25 +161,14 @@ class TransactionSenderTest {
 
     @Test
     fun broadcastTransaction_onChainCheckHangs_throwsUnconfirmed() = runTest {
-        every { signer.sign(CREATED_TRANSACTION) } returns SIGNATURE
         coEvery { nodeApiProvider.broadcastTransaction(any<SignedTransaction>()) } throws IOException("network")
         coEvery { nodeApiProvider.transactionExists(TX_ID) } coAnswers { awaitCancellation() }
 
         assertTrue(broadcastError() is TransactionError.BroadcastUnconfirmed)
     }
 
-    @Test
-    fun broadcastTransaction_signerFails_throwsSignerErrorWithoutBroadcast() = runTest {
-        val signerError = IllegalStateException("device")
-        every { signer.sign(CREATED_TRANSACTION) } throws signerError
-
-        assertSame(signerError, broadcastError())
-        coVerify(exactly = 0) { nodeApiProvider.broadcastTransaction(any<SignedTransaction>()) }
-        coVerify(exactly = 0) { nodeApiProvider.transactionExists(any()) }
-    }
-
-    private suspend fun broadcastError(createdTransaction: CreatedTransaction = CREATED_TRANSACTION): Throwable? = try {
-        transactionSender.broadcastTransaction(createdTransaction, signer)
+    private suspend fun broadcastError(signedTransaction: SignedTransaction = SIGNED_TRANSACTION): Throwable? = try {
+        transactionSender.broadcastTransaction(signedTransaction)
         null
     } catch (error: Throwable) {
         error
@@ -193,6 +181,7 @@ class TransactionSenderTest {
         private const val FEE_LIMIT = 10_000_000L
         private val SIGNATURE = ByteArray(65) { 1 }
         private val CREATED_TRANSACTION = createdTransaction(feeLimit = null)
+        private val SIGNED_TRANSACTION = CREATED_TRANSACTION.signedTransaction(SIGNATURE)
         private val REJECTION = TransactionError.BroadcastFailed(
             "CONTRACT_VALIDATE_ERROR", "balance is not sufficient", TX_ID, certainlyNotTaken = true,
         )

@@ -92,7 +92,7 @@ class Storage(
         }
 
         whereConditions.add(
-            "tx.confirmed == false"
+            "tx.confirmed = 0 AND tx.isFailed = 0"
         )
 
         val whereClause = if (whereConditions.isNotEmpty()) "WHERE ${whereConditions.joinToString(" AND ")}" else ""
@@ -105,6 +105,15 @@ class Storage(
                       """
 
         return database.transactionDao().getTransactionsByRawQuery(RoomRawQuery(sqlQuery))
+    }
+
+    /** False when the transaction is confirmed or not stored. */
+    fun markUnconfirmedAsFailed(hash: ByteArray): Boolean =
+        database.transactionDao().markUnconfirmedAsFailed(hash) > 0
+
+    /** Token history holds only transfers that happened, so its event outweighs a pending or failed state. */
+    fun confirmTransactionsWithTrc20Events() {
+        database.transactionDao().confirmTransactionsWithTrc20Events()
     }
 
     fun saveTransactions(transactions: List<Transaction>) {
@@ -263,13 +272,11 @@ class Storage(
         database.rawTransactionBroadcastDao().delete(txId)
     }
 
-    fun deleteExpiredRawTransactionBroadcastRecords(now: Long) {
-        database.rawTransactionBroadcastDao().deleteExpired(now)
-    }
+    fun rawTransactionBroadcastRecord(txId: String): RawTransactionBroadcastRecord? =
+        database.rawTransactionBroadcastDao().record(txId)
 
-    fun rawTransactionBroadcastRecordsDue(lastAttemptBefore: Long, now: Long): List<RawTransactionBroadcastRecord> {
-        return database.rawTransactionBroadcastDao().dueRecords(lastAttemptBefore, now)
-    }
+    fun rawTransactionBroadcastRecords(): List<RawTransactionBroadcastRecord> =
+        database.rawTransactionBroadcastDao().records()
 
     fun saveTrxBalance(balance: BigInteger) {
         database.balanceDao().insert(Balance(trxBalanceId(), balance))

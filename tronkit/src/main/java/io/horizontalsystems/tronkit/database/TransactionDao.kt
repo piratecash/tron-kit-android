@@ -44,6 +44,17 @@ interface TransactionDao {
     @Query("UPDATE `Transaction` SET processed = 1")
     fun markTransactionsAsProcessed()
 
+    @Query("UPDATE `Transaction` SET isFailed = 1 WHERE hash = :hash AND confirmed = 0")
+    fun markUnconfirmedAsFailed(hash: ByteArray): Int
+
+    @Query(
+        """
+        UPDATE `Transaction` SET confirmed = 1, isFailed = 0, processed = 0
+        WHERE confirmed = 0 AND EXISTS (SELECT 1 FROM Trc20EventRecord WHERE transactionHash = `Transaction`.hash)
+        """
+    )
+    fun confirmTransactionsWithTrc20Events()
+
     @Query("SELECT * FROM `Transaction` ORDER BY timestamp DESC")
     fun getTransactions(): List<Transaction>
 

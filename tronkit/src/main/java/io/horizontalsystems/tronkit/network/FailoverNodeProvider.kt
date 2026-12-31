@@ -151,18 +151,19 @@ internal class FailoverNodeProvider(
         private const val METHOD_NOT_FOUND = -32601
 
         fun forSource(rpcSource: RpcSource, eventListenerFactory: EventListener.Factory? = null) =
-            FailoverNodeProvider(
-                rpcSource.endpoints.map { endpoint ->
-                    TronGridProvider(
-                        endpoint.url,
-                        endpoint.apiKeys,
-                        endpoint.auth,
-                        eventListenerFactory,
-                        readTimeoutMs = NODE_READ_TIMEOUT_MS,
-                        waitForRateLimit = false,
-                    )
-                }
-            )
+            FailoverNodeProvider(nodes(rpcSource, eventListenerFactory))
+
+        fun nodes(rpcSource: RpcSource, eventListenerFactory: EventListener.Factory? = null): List<TronGridProvider> =
+            rpcSource.endpoints.map { endpoint ->
+                TronGridProvider(
+                    endpoint.url,
+                    endpoint.apiKeys,
+                    endpoint.auth,
+                    eventListenerFactory,
+                    readTimeoutMs = NODE_READ_TIMEOUT_MS,
+                    waitForRateLimit = false,
+                )
+            }
 
         // The chain's answer about the request: every other node would give the same one.
         private fun isAnswer(error: Throwable): Boolean = when (error) {

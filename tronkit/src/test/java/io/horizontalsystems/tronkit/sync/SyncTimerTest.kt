@@ -1,5 +1,9 @@
 package io.horizontalsystems.tronkit.sync
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import androidx.test.core.app.ApplicationProvider
 import io.horizontalsystems.tronkit.network.ConnectionManager
 import io.mockk.every
 import io.mockk.mockk
@@ -12,9 +16,16 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowNetwork
 import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
 class SyncTimerTest {
 
     private val connectionManager = mockk<ConnectionManager>(relaxed = true)
@@ -225,5 +236,47 @@ class SyncTimerTest {
         assertTrue(syncTimer.state is SyncTimer.State.Ready)
 
         syncTimer.stop()
+    }
+
+    // --- restart without network ---
+
+    @Test
+    fun start_afterStopWithoutNetwork_syncsWhenNetworkReturns() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val connectivity = shadowOf(context.getSystemService(ConnectivityManager::class.java))
+        val network = ShadowNetwork.newInstance(1)
+        val online = NetworkCapabilities().also {
+            shadowOf(it).addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            shadowOf(it).addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        }
+        fun callbacks() = connectivity.networkCallbacks.toList()
+
+        connectivity.setDefaultNetworkActive(false)
+        connectivity.clearAllNetworks()
+        val timer = SyncTimer(syncIntervalSeconds, ConnectionManager(context))
+        timer.start(testListener, this)
+        callbacks().forEach {
+            it.onAvailable(network)
+            it.onCapabilitiesChanged(network, online)
+        }
+        runCurrent()
+        assertEquals(1, syncCallCount.get())
+
+        timer.stop()
+        repeat(2) { timer.start(testListener, this) }
+        runCurrent()
+        assertTrue("Network was lost while nobody listened", timer.state is SyncTimer.State.NotReady)
+        assertEquals(1, syncCallCount.get())
+        assertEquals(1, callbacks().size)
+
+        callbacks().forEach {
+            it.onAvailable(network)
+            it.onCapabilitiesChanged(network, online)
+        }
+        runCurrent()
+        assertEquals(2, syncCallCount.get())
+
+        timer.stop()
+        assertEquals(0, callbacks().size)
     }
 }

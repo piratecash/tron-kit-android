@@ -45,6 +45,7 @@ class SyncTimer(
         this.listener = listener
         this.scope = scope
 
+        connectionManager.start()
         handleConnectionChange()
     }
 

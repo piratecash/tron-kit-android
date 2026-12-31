@@ -11,5 +11,6 @@ expect class ConnectionManager(context: PlatformContext) {
     var listener: Listener?
     var isConnected: Boolean
 
+    fun start()
     fun stop()
 }

@@ -13,5 +13,6 @@ actual class ConnectionManager actual constructor(context: PlatformContext) {
     actual var listener: Listener? = null
     actual var isConnected: Boolean = true
 
+    actual fun start() = Unit
     actual fun stop() = Unit
 }

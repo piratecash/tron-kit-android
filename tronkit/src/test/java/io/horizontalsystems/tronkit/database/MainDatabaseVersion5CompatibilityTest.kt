@@ -36,7 +36,7 @@ class MainDatabaseVersion5CompatibilityTest {
             assertEquals(BigInteger("987654321"), database.balanceDao().getBalance("TRC20|TFixtureToken")?.balance)
 
             val queuedTransaction = database.rawTransactionBroadcastDao()
-                .dueRecords(lastAttemptBefore = 1_700_000_001_000L, now = 1_700_000_000_000L)
+                .records()
                 .single()
             assertEquals("fixture-tx-id", queuedTransaction.txId)
             assertArrayEquals(byteArrayOf(0x0a, 0x02, 0x00, 0x01), queuedTransaction.rawTransaction)

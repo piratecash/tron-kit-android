@@ -1,5 +1,6 @@
 package io.horizontalsystems.tronkit.network
 
+import io.horizontalsystems.tronkit.FakeNode
 import io.horizontalsystems.tronkit.TronKit.TransactionError
 import io.horizontalsystems.tronkit.models.Address
 import io.horizontalsystems.tronkit.models.RpcSource
@@ -11,10 +12,7 @@ import io.horizontalsystems.tronkit.transaction.FeeProvider
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
-import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
-import okhttp3.mockwebserver.MockWebServer
-import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -26,36 +24,14 @@ import org.junit.Test
 import java.io.IOException
 import java.math.BigInteger
 import java.util.Base64
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TestTimeSource
 
 class FailoverNodeProviderTest {
 
-    /** Answers the bodies set per path; any other path gets a 503. */
-    private class Node {
-        val answers = ConcurrentHashMap<String, MockResponse>()
-        val server = MockWebServer().apply {
-            dispatcher = object : Dispatcher() {
-                override fun dispatch(request: RecordedRequest): MockResponse =
-                    answers[request.path.orEmpty()] ?: MockResponse().setResponseCode(503)
-            }
-            start()
-        }
-        val url = server.url("/").toUrl()
-
-        fun answer(path: String, body: String) {
-            answers[path] = MockResponse().addHeader("Content-Type", "application/json").setBody(body)
-        }
-
-        fun takeRequest(): RecordedRequest =
-            server.takeRequest(1, TimeUnit.SECONDS) ?: throw AssertionError("no request")
-    }
-
-    private val first = Node()
-    private val second = Node()
+    private val first = FakeNode()
+    private val second = FakeNode()
 
     @After
     fun tearDown() {
@@ -173,7 +149,7 @@ class FailoverNodeProviderTest {
             it.fetchChainParameters().single().value
         },
         NodeCall(
-            "/wallet/getnowblock",
+            "/wallet/getblock",
             """{"blockID":"b","block_header":{"raw_data":{"number":5,"timestamp":6}}}""",
             NowBlock(number = 5, blockId = "b", timestamp = 6),
         ) { it.getNowBlock() },

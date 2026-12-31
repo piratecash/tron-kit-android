@@ -510,4 +510,25 @@ class TronGridProviderTest {
             signature = listOf("00"),
         )
     }
+
+    // --- getTransactionInfoById ---
+
+    @Test
+    fun getTransactionInfoById_emptyObject_returnsNull() = runBlocking {
+        enqueueJson("{}")
+
+        assertNull(createProvider().getTransactionInfoById("abc"))
+    }
+
+    @Test
+    fun getTransactionInfoById_objectWithoutBlockNumber_throws() = runBlocking {
+        enqueueJson("""{"message":"try again later"}""")
+
+        try {
+            createProvider().getTransactionInfoById("abc")
+            fail("expected NodeResponseError")
+        } catch (error: NodeResponseError) {
+            assertTrue(error.isNodeState)
+        }
+    }
 }

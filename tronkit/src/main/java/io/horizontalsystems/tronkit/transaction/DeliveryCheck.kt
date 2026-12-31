@@ -17,16 +17,19 @@ internal class DeliveryCheck(
     private val timeout: Duration = 5.seconds,
 ) {
     suspend fun isDelivered(error: Throwable, txId: String): Boolean =
-        error.isDuplicateTransaction() || existsOnChain(txId)
+        error.isDuplicateTransaction() || isKnownToNode(txId)
 
-    /** `gettransactionbyid` sees a transaction only once it is in a block, so one look right after a failure misses it. */
-    suspend fun awaitOnChain(txId: String): Boolean =
+    /**
+     * `gettransactionbyid` also returns a transaction that only waits in the node's memory: it proves delivery, not inclusion
+     * in a block. Nodes learn about it from each other with a delay, so one look right after a failure may miss it.
+     */
+    suspend fun awaitKnownToNode(txId: String): Boolean =
         withTimeoutOrNull(15.seconds) {
-            while (!existsOnChain(txId)) delay(1.seconds)
+            while (!isKnownToNode(txId)) delay(1.seconds)
             true
         } == true
 
-    private suspend fun existsOnChain(txId: String): Boolean =
+    private suspend fun isKnownToNode(txId: String): Boolean =
         try {
             withTimeoutOrNull(timeout) { nodeApiProvider.transactionExists(txId) } == true
         } catch (error: CancellationException) {

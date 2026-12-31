@@ -14,6 +14,7 @@ import io.horizontalsystems.tronkit.rpc.BlockNumberJsonRpc
 import io.horizontalsystems.tronkit.rpc.CallJsonRpc
 import io.horizontalsystems.tronkit.rpc.DefaultBlockParameter
 import io.horizontalsystems.tronkit.toHexString
+import io.horizontalsystems.tronkit.transaction.SentTransactionTracker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,6 +37,7 @@ class Syncer(
     private val chainParameterManager: ChainParameterManager,
     private val transactionSyncer: TransactionSyncer?,
     private val storage: Storage,
+    private val sentTransactionTracker: SentTransactionTracker,
     private val timeSource: TimeSource = TimeSource.Monotonic,
 ) : SyncTimer.Listener {
 
@@ -103,6 +105,7 @@ class Syncer(
 
     override fun sync() {
         val scope = this.scope ?: return
+        scope.launch { sentTransactionTracker.followAll() }
         if (!syncing.compareAndSet(false, true)) return
 
         scope.launch {

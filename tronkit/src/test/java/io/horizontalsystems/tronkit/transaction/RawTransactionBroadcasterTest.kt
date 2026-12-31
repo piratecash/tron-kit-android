@@ -15,23 +15,21 @@ import io.horizontalsystems.tronkit.toRawHexString
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
-import io.mockk.just
 import io.mockk.mockk
-import io.mockk.runs
 import io.mockk.verify
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.test.advanceUntilIdle
-import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
 import java.io.IOException
 
 @OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
 class RawTransactionBroadcasterTest {
     private interface TestNodeApiProvider : INodeApiProvider
 
@@ -42,24 +40,37 @@ class RawTransactionBroadcasterTest {
         nodeApiProvider = nodeApiProvider,
         storage = storage,
         currentTimeProvider = { now },
-        retryIntervalMs = 1_000,
         networkTimeoutMs = 1_000
     )
 
     init {
         coEvery { nodeApiProvider.transactionExists(any()) } returns false
+        every { storage.rawTransactionBroadcastRecord(any()) } returns null
     }
 
     @Test
-    fun broadcast_success_returnsSubmittedWithoutQueue() = runTest {
+    fun broadcast_success_leavesRecordWithAndWithoutMetadata() = runTest {
         coEvery { nodeApiProvider.broadcastTransaction(any()) } returns TX_ID
 
-        val result = broadcaster.broadcast(RAW_TRANSACTION, RawTransactionRetryMetadata(EXPIRATION))
+        listOf(RawTransactionRetryMetadata(EXPIRATION), null).forEach { metadata ->
+            val result = broadcaster.broadcast(RAW_TRANSACTION, metadata)
+            assertEquals(TX_ID, result.txId)
+            assertEquals(RawTransactionBroadcastStatus.Submitted, result.status)
+        }
 
-        assertEquals(TX_ID, result.txId)
-        assertEquals(RawTransactionBroadcastStatus.Submitted, result.status)
-        coVerify(exactly = 0) { nodeApiProvider.transactionExists(any()) }
-        verify(exactly = 0) { storage.insertRawTransactionBroadcastRecord(any()) }
+        verify(exactly = 2) {
+            storage.insertRawTransactionBroadcastRecord(
+                match { it.txId == TX_ID && it.expiration == EXPIRATION && it.rawTransaction.contentEquals(RAW_TRANSACTION) }
+            )
+        }
+    }
+
+    @Test
+    fun broadcast_storageFailsAfterSuccess_returnsSubmitted() = runTest {
+        coEvery { nodeApiProvider.broadcastTransaction(any()) } returns TX_ID
+        every { storage.insertRawTransactionBroadcastRecord(any()) } throws IllegalStateException("database")
+
+        assertEquals(RawTransactionBroadcastStatus.Submitted, broadcaster.broadcast(RAW_TRANSACTION, null).status)
     }
 
     @Test
@@ -139,17 +150,6 @@ class RawTransactionBroadcasterTest {
     }
 
     @Test
-    fun retry_busyWithEchoedTxId_keepsRecord() = runTest {
-        every { storage.rawTransactionBroadcastRecordsDue(any(), any()) } returns listOf(RECORD)
-        coEvery { nodeApiProvider.broadcastTransaction(any()) } throws notTaken("SERVER_BUSY")
-
-        broadcaster.retryQueued()
-
-        verify { storage.updateRawTransactionBroadcastRecord(match { it.txId == TX_ID && it.retriesCount == 1 }) }
-        verify(exactly = 0) { storage.deleteRawTransactionBroadcastRecord(TX_ID) }
-    }
-
-    @Test
     fun broadcast_busyAfterLostAnswer_queuesOrReportsKnownWithoutMetadata() = runTest {
         coEvery { nodeApiProvider.broadcastTransaction(any()) } throws unclear("SERVER_BUSY")
 
@@ -161,19 +161,8 @@ class RawTransactionBroadcasterTest {
     }
 
     @Test
-    fun retry_busyAfterLostAnswer_keepsRecord() = runTest {
-        every { storage.rawTransactionBroadcastRecordsDue(any(), any()) } returns listOf(RECORD)
-        listOf("SERVER_BUSY", "BANDWITH_ERROR").forEach { code ->
-            coEvery { nodeApiProvider.broadcastTransaction(any()) } throws unclear(code)
-            broadcaster.retryQueued()
-        }
-
-        verify(exactly = 0) { storage.deleteRawTransactionBroadcastRecord(TX_ID) }
-    }
-
-    @Test
     fun broadcast_refusedWhileQueued_staysQueued() = runTest {
-        every { storage.rawTransactionBroadcastRecordsDue(any(), any()) } returns listOf(RECORD)
+        every { storage.rawTransactionBroadcastRecord(TX_ID) } returns RECORD
         coEvery { nodeApiProvider.broadcastTransaction(any()) } throws notTaken("CONTRACT_VALIDATE_ERROR")
 
         val result = broadcaster.broadcast(RAW_TRANSACTION, retryMetadata = null)
@@ -204,7 +193,7 @@ class RawTransactionBroadcasterTest {
         assertEquals(RawTransactionBroadcastStatus.Queued, result.status)
         verify {
             storage.insertRawTransactionBroadcastRecord(
-                match { it.txId == TX_ID && it.expiration == EXPIRATION && it.retriesCount == 0 }
+                match { it.txId == TX_ID && it.expiration == EXPIRATION && it.lastAttemptAt == null && it.retriesCount == 0 }
             )
         }
     }
@@ -323,127 +312,16 @@ class RawTransactionBroadcasterTest {
         assertEquals(RawTransactionBroadcastStatus.Submitted, submitted.status)
     }
 
-    @Test
-    fun retry_existingOnChain_deletesWithoutBroadcast() = runTest {
-        every { storage.rawTransactionBroadcastRecordsDue(any(), any()) } returns listOf(RECORD)
-        coEvery { nodeApiProvider.transactionExists(TX_ID) } returns true
-
-        broadcaster.retryQueued()
-
-        verify { storage.deleteRawTransactionBroadcastRecord(TX_ID) }
-        coVerify(exactly = 0) { nodeApiProvider.broadcastTransaction(any()) }
-    }
-
-    @Test
-    fun retry_success_deletesRecord() = runTest {
-        every { storage.rawTransactionBroadcastRecordsDue(any(), any()) } returns listOf(RECORD)
-        coEvery { nodeApiProvider.transactionExists(TX_ID) } returns false
-        coEvery { nodeApiProvider.broadcastTransaction(any()) } returns TX_ID
-
-        broadcaster.retryQueued()
-
-        verify { storage.deleteRawTransactionBroadcastRecord(TX_ID) }
-    }
-
-    @Test
-    fun retry_expired_deletesWithoutBroadcast() = runTest {
-        now = EXPIRATION
-        every { storage.rawTransactionBroadcastRecordsDue(any(), any()) } returns listOf(RECORD)
-
-        broadcaster.retryQueued()
-
-        verify { storage.deleteExpiredRawTransactionBroadcastRecords(EXPIRATION) }
-        coVerify(exactly = 0) { nodeApiProvider.broadcastTransaction(any()) }
-    }
-
-    @Test
-    fun retry_transient_updatesRetryState() = runTest {
-        every { storage.rawTransactionBroadcastRecordsDue(any(), any()) } returns listOf(RECORD)
-        every { storage.updateRawTransactionBroadcastRecord(any()) } just runs
-        coEvery { nodeApiProvider.transactionExists(TX_ID) } returns false
-        coEvery { nodeApiProvider.broadcastTransaction(any()) } throws IOException("network")
-
-        broadcaster.retryQueued()
-
-        verify {
-            storage.updateRawTransactionBroadcastRecord(
-                match { it.txId == TX_ID && it.retriesCount == 1 && it.lastAttemptAt == NOW }
-            )
-        }
-    }
-
-    @Test
-    fun retry_permanentCode_deletesRecord() = runTest {
-        every { storage.rawTransactionBroadcastRecordsDue(any(), any()) } returns listOf(RECORD)
-        coEvery { nodeApiProvider.transactionExists(TX_ID) } returns false
-        coEvery { nodeApiProvider.broadcastTransaction(any()) } throws TransactionError.BroadcastFailed(
-            code = "CONTRACT_VALIDATE_ERROR",
-            message = "invalid contract",
-            txId = null
-        )
-
-        broadcaster.retryQueued()
-
-        verify { storage.deleteRawTransactionBroadcastRecord(TX_ID) }
-    }
-
-    @Test
-    fun retry_hangingRequest_updatesRetryStateAndContinuesBatch() = runTest {
-        every { storage.rawTransactionBroadcastRecordsDue(any(), any()) } returns listOf(RECORD, RECORD_2)
-        every { storage.updateRawTransactionBroadcastRecord(any()) } just runs
-        coEvery { nodeApiProvider.transactionExists(any()) } returns false
-        coEvery { nodeApiProvider.broadcastTransaction(match { it.txID == TX_ID }) } coAnswers {
-            delay(2_000)
-            TX_ID
-        }
-        coEvery { nodeApiProvider.broadcastTransaction(match { it.txID == TX_ID_2 }) } returns TX_ID_2
-
-        broadcaster.retryQueued()
-
-        verify { storage.updateRawTransactionBroadcastRecord(match { it.txId == TX_ID && it.retriesCount == 1 }) }
-        verify { storage.deleteRawTransactionBroadcastRecord(TX_ID_2) }
-    }
-
-    @Test
-    fun retryQueued_alreadyRunning_skipsConcurrentCall() = runTest {
-        every { storage.rawTransactionBroadcastRecordsDue(any(), any()) } returns listOf(RECORD)
-        every { storage.updateRawTransactionBroadcastRecord(any()) } just runs
-        coEvery { nodeApiProvider.transactionExists(TX_ID) } coAnswers {
-            delay(2_000)
-            false
-        }
-
-        val retryJob = launch { broadcaster.retryQueued() }
-        runCurrent()
-        broadcaster.retryQueued()
-        advanceUntilIdle()
-        retryJob.join()
-
-        verify(exactly = 1) { storage.rawTransactionBroadcastRecordsDue(any(), any()) }
-        coVerify(exactly = 1) { nodeApiProvider.transactionExists(TX_ID) }
-    }
-
     companion object {
         private const val RAW_DATA_HEX = "0a020001"
-        private const val RAW_DATA_HEX_2 = "0a020002"
         private val TX_ID = Utils.sha256(RAW_DATA_HEX.hexStringToByteArray()).toRawHexString()
-        private val TX_ID_2 = Utils.sha256(RAW_DATA_HEX_2.hexStringToByteArray()).toRawHexString()
         private const val EXPIRATION = 1_700_000_300_000L
         private const val NOW = 1_700_000_000_000L
         private val SIGNATURE = "01".repeat(65)
         private val RAW_TRANSACTION = rawTransaction(TX_ID, RAW_DATA_HEX)
-        private val RAW_TRANSACTION_2 = rawTransaction(TX_ID_2, RAW_DATA_HEX_2)
         private val RECORD = RawTransactionBroadcastRecord(
             txId = TX_ID,
             rawTransaction = RAW_TRANSACTION,
-            expiration = EXPIRATION,
-            createdAt = NOW,
-            lastAttemptAt = NOW - 2_000,
-            retriesCount = 0
-        )
-        private val RECORD_2 = RawTransactionBroadcastRecord(
-            txId = TX_ID_2,
-            rawTransaction = RAW_TRANSACTION_2,
             expiration = EXPIRATION,
             createdAt = NOW,
             lastAttemptAt = NOW - 2_000,

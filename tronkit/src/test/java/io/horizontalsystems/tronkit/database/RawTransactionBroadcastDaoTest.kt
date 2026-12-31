@@ -34,7 +34,7 @@ class RawTransactionBroadcastDaoTest {
         dao.insert(record(retriesCount = 0))
         dao.insert(record(retriesCount = 5))
 
-        val records = dao.dueRecords(lastAttemptBefore = 2_000, now = 1_000)
+        val records = dao.records()
 
         assertEquals(1, records.size)
         assertEquals(0, records.single().retriesCount)
@@ -47,7 +47,7 @@ class RawTransactionBroadcastDaoTest {
 
         dao.update(initialRecord.retried(now = 1_500))
 
-        val records = dao.dueRecords(lastAttemptBefore = 2_000, now = 1_000)
+        val records = dao.records()
 
         assertEquals(1, records.size)
         assertEquals(1, records.single().retriesCount)

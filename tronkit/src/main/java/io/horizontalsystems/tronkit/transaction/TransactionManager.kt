@@ -222,6 +222,14 @@ class TransactionManager(
         return true
     }
 
+    /** Closes a sent transaction that no block can contain any more; a confirmed one stays as it is. */
+    fun markDropped(txId: String) {
+        val hash = txId.hexStringToByteArray()
+        if (storage.markUnconfirmedAsFailed(hash)) {
+            emit(storage.getTransactions(listOf(hash)), initial = false)
+        }
+    }
+
     private fun contractsWithWithdrawAmount(txData: RegularTransactionData): List<ContractRaw> {
         return if (txData.withdraw_amount == null) {
             txData.raw_data.contract
@@ -275,6 +283,7 @@ class TransactionManager(
 
         storage.saveTrc20Events(trc20Events)
         storage.saveTransactionsIfNotExists(transactions)
+        if (confirmed) storage.confirmTransactionsWithTrc20Events()
     }
 
     data class TransactionWithTags(
